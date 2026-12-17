@@ -1,7 +1,7 @@
 param(
     [string]$ProjectRoot = (Split-Path -Parent $PSScriptRoot),
     [string]$ServerRoot = (Resolve-Path (Join-Path (Split-Path -Parent $PSScriptRoot) '..\Doodle-Server')).Path,
-    [ValidateSet(1, 2)]
+    [ValidateSet(1)]
     [int]$TestMode = 1,
     [string]$ServerHost = '',
     [string]$OldVersion = '1.2.0',
@@ -40,9 +40,6 @@ function Resolve-TestServerHost {
     if ($ServerHost) {
         return $ServerHost
     }
-    if ($TestMode -eq 2) {
-        return 'server2.rpgwo.org'
-    }
     return '192.168.1.46'
 }
 
@@ -68,7 +65,7 @@ function Build-TestUpdater($Version, $Name) {
     }
 }
 
-$suffix = if ($TestMode -eq 2) { 'server2' } else { 'local' }
+$suffix = 'local'
 $oldName = "CollabDoodle-test-updater-old-$suffix"
 $updateName = "CollabDoodle-test-updater-update-$suffix"
 

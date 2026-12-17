@@ -25,9 +25,11 @@ static const size_t EVENT_COUNT_LIMIT = 128;
 // relying on the smaller stack used by the former raw-TCP worker.
 static const size_t NETWORK_WORKER_STACK_SIZE = 256 * 1024;
 // Old 3DS hardware performs the TLS 1.2 certificate and ECDSA work in
-// software. Keep this bounded, but do not apply desktop-class handshake
-// timing to the ARM11.
-static const int CONNECT_TIMEOUT_MS = 30000;
+// software. Give TLS its full historical budget, while independently bounding
+// a dead TCP route and a server that never completes the HTTP upgrade.
+static const int TCP_CONNECT_TIMEOUT_MS = 10000;
+static const int TLS_HANDSHAKE_TIMEOUT_MS = 30000;
+static const int WEBSOCKET_HANDSHAKE_TIMEOUT_MS = 10000;
 static const int RECONNECT_DELAYS_MS[] = {500, 1000, 2000, 4000, 8000, 15000};
 static const u64 WIFI_STATUS_POLL_MS = 250;
 static const u64 WIFI_RESTORE_SETTLE_MS = 1000;
@@ -52,6 +54,92 @@ static std::deque<OutgoingMessage> gOutgoing;
 static std::deque<NetworkEvent> gIncoming;
 static char gLastError[160] = "offline";
 static char gLastErrorSnapshot[160] = "offline";
+static NetworkConnectionProgress gConnectionProgress;
+static u64 gConnectionPhaseStartedAt = 0;
+static u64 gConnectionAttemptStartedAt = 0;
+
+static uint32_t elapsedMilliseconds(u64 startedAt)
+{
+    if (startedAt == 0)
+        return 0;
+    u64 elapsed = osGetTime() - startedAt;
+    return elapsed > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)elapsed;
+}
+
+static void setConnectionPhaseLocked(NetworkConnectionPhase phase)
+{
+    if (gConnectionProgress.phase != phase)
+    {
+        gConnectionProgress.phase = phase;
+        gConnectionPhaseStartedAt = osGetTime();
+    }
+}
+
+static void setConnectionPhase(NetworkConnectionPhase phase)
+{
+    LightLock_Lock(&gLock);
+    setConnectionPhaseLocked(phase);
+    LightLock_Unlock(&gLock);
+}
+
+static NetworkConnectionPhase mapConnectPhase(WebSocketClient::ConnectPhase phase)
+{
+    switch (phase)
+    {
+        case WebSocketClient::CONNECT_PHASE_DNS:
+            return NETWORK_CONNECTION_DNS;
+        case WebSocketClient::CONNECT_PHASE_TCP:
+            return NETWORK_CONNECTION_TCP;
+        case WebSocketClient::CONNECT_PHASE_TLS_HANDSHAKE:
+            return NETWORK_CONNECTION_TLS_HANDSHAKE;
+        case WebSocketClient::CONNECT_PHASE_WEBSOCKET_HANDSHAKE:
+            return NETWORK_CONNECTION_WEBSOCKET_HANDSHAKE;
+    }
+    return NETWORK_CONNECTION_FAILED;
+}
+
+static bool trackConnectProgress(WebSocketClient::ConnectPhase phase,
+                                 const WebSocketClient::ConnectMetrics& metrics,
+                                 void*)
+{
+    LightLock_Lock(&gLock);
+    setConnectionPhaseLocked(mapConnectPhase(phase));
+    gConnectionProgress.dnsMs = metrics.dnsMs;
+    gConnectionProgress.tcpMs = metrics.tcpMs;
+    gConnectionProgress.tlsHandshakeMs = metrics.tlsHandshakeMs;
+    gConnectionProgress.websocketHandshakeMs = metrics.websocketHandshakeMs;
+    gConnectionProgress.transportTotalMs = metrics.transportTotalMs;
+    gConnectionProgress.resumed = metrics.resumed;
+    bool keepGoing = gInitialized && !gStopRequested && !gDisconnectRequested &&
+                     !gReconnectRequested && gAutoReconnect;
+    LightLock_Unlock(&gLock);
+    return keepGoing;
+}
+
+static bool connectionAttemptCancelled()
+{
+    LightLock_Lock(&gLock);
+    bool cancelled = gStopRequested || gDisconnectRequested ||
+                     gReconnectRequested || !gAutoReconnect;
+    LightLock_Unlock(&gLock);
+    return cancelled;
+}
+
+static void beginConnectionAttempt()
+{
+    LightLock_Lock(&gLock);
+    uint32_t tlsInitMs = gConnectionProgress.tlsInitMs;
+    uint32_t nextAttempt = gConnectionProgress.attempt == 0xFFFFFFFFu
+                               ? 0xFFFFFFFFu
+                               : gConnectionProgress.attempt + 1;
+    gConnectionProgress = NetworkConnectionProgress();
+    gConnectionProgress.tlsInitMs = tlsInitMs;
+    gConnectionProgress.attempt = nextAttempt;
+    gConnectionAttemptStartedAt = osGetTime();
+    gConnectionPhaseStartedAt = gConnectionAttemptStartedAt;
+    gConnectionProgress.phase = NETWORK_CONNECTION_DNS;
+    LightLock_Unlock(&gLock);
+}
 
 static void setLastErrorLocked(const char *message)
 {
@@ -200,6 +288,8 @@ static void networkWorker(void *)
             discardOutgoing();
             discardIncoming();
             setConnectionState(false, false, requestReconnect ? "reconnecting" : "offline");
+            setConnectionPhase(requestReconnect ? NETWORK_CONNECTION_RETRY_WAIT
+                                                : NETWORK_CONNECTION_IDLE);
             if (wasConnected && requestDisconnect)
                 enqueueEvent(NETWORK_EVENT_DISCONNECTED, NULL, 0, "disconnected");
             retryIndex = 0;
@@ -224,6 +314,7 @@ static void networkWorker(void *)
                     discardOutgoing();
                     discardIncoming();
                     setConnectionState(false, false, "waiting for Wi-Fi");
+                    setConnectionPhase(NETWORK_CONNECTION_WAITING_FOR_WIFI);
                     nextAttemptAt = 0;
                     if (wasConnected)
                         enqueueEvent(NETWORK_EVENT_DISCONNECTED, NULL, 0, "Wi-Fi disconnected");
@@ -232,32 +323,50 @@ static void networkWorker(void *)
                 {
                     nextAttemptAt = now + WIFI_RESTORE_SETTLE_MS;
                     setConnectionState(false, false, "Wi-Fi restored");
+                    setConnectionPhase(NETWORK_CONNECTION_RETRY_WAIT);
                 }
             }
             nextWifiStatusAt = now + WIFI_STATUS_POLL_MS;
         }
 
+        if (!websocket.isConnected() && autoReconnect && wifiConnected &&
+            now < nextAttemptAt)
+            setConnectionPhase(NETWORK_CONNECTION_RETRY_WAIT);
+
         if (!websocket.isConnected() && autoReconnect && wifiConnected && now >= nextAttemptAt)
         {
             setConnectionState(false, true, "connecting");
+            beginConnectionAttempt();
             bool didConnect = websocket.connect(SERVER_WS_HOST, SERVER_WS_PORT, SERVER_WS_PATH,
-                                                SERVER_WS_SECURE != 0, CONNECT_TIMEOUT_MS);
+                                                SERVER_WS_SECURE != 0,
+                                                TCP_CONNECT_TIMEOUT_MS,
+                                                TLS_HANDSHAKE_TIMEOUT_MS,
+                                                WEBSOCKET_HANDSHAKE_TIMEOUT_MS,
+                                                trackConnectProgress, NULL);
+            if (didConnect && connectionAttemptCancelled())
+            {
+                websocket.close();
+                didConnect = false;
+            }
             if (didConnect)
             {
                 retryIndex = 0;
                 setConnectionState(true, false, "connected");
+                setConnectionPhase(NETWORK_CONNECTION_CONNECTED);
                 discardIncoming();
                 if (!enqueueEvent(NETWORK_EVENT_CONNECTED, NULL, 0, NULL))
                 {
                     websocket.close(1011);
                     setConnectionState(false, false, "unable to announce WebSocket connection");
+                    setConnectionPhase(NETWORK_CONNECTION_FAILED);
                     nextAttemptAt = osGetTime() + RECONNECT_DELAYS_MS[0];
                 }
             }
-            else
+            else if (!connectionAttemptCancelled())
             {
                 const char *error = websocket.lastError();
                 setConnectionState(false, false, error);
+                setConnectionPhase(NETWORK_CONNECTION_FAILED);
                 discardIncoming();
                 enqueueEvent(NETWORK_EVENT_ERROR, NULL, 0, error);
                 unsigned int delayIndex = std::min(retryIndex,
@@ -280,6 +389,7 @@ static void networkWorker(void *)
                 if (!queued)
                 {
                     setConnectionState(false, false, websocket.lastError());
+                    setConnectionPhase(NETWORK_CONNECTION_FAILED);
                     discardIncoming();
                     enqueueEvent(NETWORK_EVENT_ERROR, NULL, 0, websocket.lastError());
                     websocket.close(1011);
@@ -294,6 +404,7 @@ static void networkWorker(void *)
             {
                 const char *error = websocket.lastError();
                 setConnectionState(false, false, error);
+                setConnectionPhase(NETWORK_CONNECTION_FAILED);
                 discardIncoming();
                 enqueueEvent(NETWORK_EVENT_DISCONNECTED, NULL, 0, error);
                 discardOutgoing();
@@ -318,6 +429,7 @@ static void networkWorker(void *)
                 {
                     websocket.close(1009);
                     setConnectionState(false, false, "network receive queue full");
+                    setConnectionPhase(NETWORK_CONNECTION_FAILED);
                     discardOutgoing();
                     discardIncoming();
                     enqueueEvent(NETWORK_EVENT_ERROR, NULL, 0, "network receive queue full");
@@ -335,6 +447,7 @@ static void networkWorker(void *)
 
     websocket.close();
     setConnectionState(false, false, "offline");
+    setConnectionPhase(NETWORK_CONNECTION_IDLE);
 }
 
 static bool queueOutgoing(bool text, const void *buffer, size_t length, bool sessionHello = false)
@@ -405,6 +518,7 @@ bool NetworkManager::initialize()
     else
         printf("AC status service unavailable: 0x%08lx; using WebSocket heartbeat recovery.\n",
                (unsigned long)acResult);
+    u64 tlsInitStartedAt = osGetTime();
     if (!TlsStream::initialize())
     {
         printf("TLS initialization failed.\n");
@@ -418,6 +532,7 @@ bool NetworkManager::initialize()
         gSocBuffer = NULL;
         return false;
     }
+    uint32_t tlsInitMs = elapsedMilliseconds(tlsInitStartedAt);
 
     LightLock_Lock(&gLock);
     gStopRequested = false;
@@ -431,6 +546,11 @@ bool NetworkManager::initialize()
     gIncoming.clear();
     gOutgoingBytes = 0;
     gIncomingBytes = 0;
+    gConnectionProgress = NetworkConnectionProgress();
+    gConnectionProgress.tlsInitMs = tlsInitMs;
+    gConnectionProgress.phase = NETWORK_CONNECTION_RETRY_WAIT;
+    gConnectionPhaseStartedAt = osGetTime();
+    gConnectionAttemptStartedAt = 0;
     setLastErrorLocked("connecting");
     gInitialized = true;
     LightLock_Unlock(&gLock);
@@ -445,6 +565,7 @@ bool NetworkManager::initialize()
         LightLock_Lock(&gLock);
         gInitialized = false;
         setLastErrorLocked("network worker creation failed");
+        setConnectionPhaseLocked(NETWORK_CONNECTION_FAILED);
         LightLock_Unlock(&gLock);
         TlsStream::shutdown();
         if (gAcInitialized)
@@ -487,6 +608,7 @@ void NetworkManager::shutdown()
     gIncoming.clear();
     gOutgoingBytes = 0;
     gIncomingBytes = 0;
+    setConnectionPhaseLocked(NETWORK_CONNECTION_IDLE);
     LightLock_Unlock(&gLock);
     TlsStream::shutdown();
     if (gAcInitialized)
@@ -591,6 +713,7 @@ bool NetworkManager::disconnect()
     gOutgoingBytes = 0;
     gIncoming.clear();
     gIncomingBytes = 0;
+    setConnectionPhaseLocked(NETWORK_CONNECTION_IDLE);
     CondVar_WakeUp(&gCondition, 1);
     LightLock_Unlock(&gLock);
     return true;
@@ -615,6 +738,7 @@ bool NetworkManager::reconnect()
     // small producer/consumer race between this call and the next worker tick.
     gIncoming.clear();
     gIncomingBytes = 0;
+    setConnectionPhaseLocked(NETWORK_CONNECTION_RETRY_WAIT);
     CondVar_WakeUp(&gCondition, 1);
     LightLock_Unlock(&gLock);
     return true;
@@ -652,4 +776,46 @@ const char *NetworkManager::lastError()
     snprintf(gLastErrorSnapshot, sizeof(gLastErrorSnapshot), "%s", gLastError);
     LightLock_Unlock(&gLock);
     return gLastErrorSnapshot;
+}
+
+NetworkConnectionProgress NetworkManager::connectionProgress()
+{
+    LightLock_Lock(&gLock);
+    NetworkConnectionProgress progress = gConnectionProgress;
+    progress.phaseElapsedMs = elapsedMilliseconds(gConnectionPhaseStartedAt);
+    if (progress.phase == NETWORK_CONNECTION_DNS ||
+        progress.phase == NETWORK_CONNECTION_TCP ||
+        progress.phase == NETWORK_CONNECTION_TLS_HANDSHAKE ||
+        progress.phase == NETWORK_CONNECTION_WEBSOCKET_HANDSHAKE)
+        progress.attemptElapsedMs = elapsedMilliseconds(gConnectionAttemptStartedAt);
+    else
+        progress.attemptElapsedMs = progress.transportTotalMs;
+    LightLock_Unlock(&gLock);
+    return progress;
+}
+
+const char *NetworkManager::connectionPhaseLabel(NetworkConnectionPhase phase)
+{
+    switch (phase)
+    {
+        case NETWORK_CONNECTION_IDLE:
+            return "Offline";
+        case NETWORK_CONNECTION_WAITING_FOR_WIFI:
+            return "Waiting for Wi-Fi";
+        case NETWORK_CONNECTION_RETRY_WAIT:
+            return "Retrying connection";
+        case NETWORK_CONNECTION_DNS:
+            return "Resolving server";
+        case NETWORK_CONNECTION_TCP:
+            return "Connecting to server";
+        case NETWORK_CONNECTION_TLS_HANDSHAKE:
+            return "Securing connection";
+        case NETWORK_CONNECTION_WEBSOCKET_HANDSHAKE:
+            return "Opening live canvas";
+        case NETWORK_CONNECTION_CONNECTED:
+            return "Connected";
+        case NETWORK_CONNECTION_FAILED:
+            return "Connection failed";
+    }
+    return "Connecting";
 }

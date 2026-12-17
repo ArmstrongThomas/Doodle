@@ -14,7 +14,7 @@ $env:DEVKITARM = 'C:\devkitPro\devkitARM'
 $env:PATH = 'C:\devkitPro\msys2\usr\bin;C:\devkitPro\tools\bin;C:\devkitPro\devkitARM\bin;' + $env:PATH
 
 $make = 'C:\devkitPro\msys2\usr\bin\make.exe'
-$testBuildName = if ($TestMode -eq 2) { 'CollabDoodle-test-server2.3dsx' } else { 'CollabDoodle-test-local.3dsx' }
+$testBuildName = if ($TestMode -eq 2) { 'CollabDoodle-test-production.3dsx' } else { 'CollabDoodle-test-local.3dsx' }
 $testBuild = Join-Path $root $testBuildName
 
 if (-not (Test-Path -LiteralPath $AzaharPath)) {

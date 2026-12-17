@@ -4,7 +4,7 @@ Collab Doodle is a Nintendo 3DS homebrew client for drawing together on shared s
 
 ## Current Release
 
-- Version: `1.6.2`
+- Version: `1.6.3`
 
 ## Features
 
@@ -85,9 +85,9 @@ Editing a named preset changes its label to Custom. If a newly selected button i
 - Right-handed stylus: D-Pad modifiers, L Quick Eraser, START Refresh.
 - Left-handed stylus: face-button modifiers, R Quick Eraser, START Refresh.
 
-## Server Links
+## Service Links
 
-- Live canvas viewer: [https://doodle.7db.pw/](https://doodle.7db.pw/)
+- Web client: [https://webdoodle.7db.pw/](https://webdoodle.7db.pw/)
 - Gallery: [https://doodle.7db.pw/gallery.html](https://doodle.7db.pw/gallery.html)
 
 ## Build Requirements
@@ -116,24 +116,22 @@ make
 The Makefile exposes these primary release/server variables:
 
 ```make
-APP_VERSION ?= 1.6.2
+APP_VERSION ?= 1.6.3
 CHAT_ENABLED ?= 0
 TEST_MODE ?= 0
 LOCAL_SERVER_HOST ?= 192.168.1.46
-REMOTE_TEST_SERVER_HOST ?= server2.rpgwo.org
 LIVE_SERVER_HOST ?= doodle.7db.pw
 LIVE_SERVER_WS_PORT ?= 443
 LIVE_SERVER_WS_PATH ?= /ws/3ds
 LIVE_SERVER_HTTPS_PORT ?= 443
 LOCAL_SERVER_PORT ?= 3000
-REMOTE_TEST_SERVER_HTTPS_PORT ?= 443
 ```
 
 `TEST_MODE` selects the compiled server target:
 
 - `0`: `wss://doodle.7db.pw/ws/3ds` for realtime traffic and `https://doodle.7db.pw` for updates.
 - `1`: `ws://192.168.1.46:3000/ws/3ds` for local LAN testing. The updater is disabled by default.
-- `2`: `wss://server2.rpgwo.org/ws/3ds` and HTTPS on port `443`. The updater is disabled by default.
+- `2`: production smoke testing against `wss://doodle.7db.pw/ws/3ds`. It uses the test title ID and always keeps the updater disabled.
 
 Build the normal live release:
 
@@ -148,22 +146,18 @@ Local 3dslink test build with updater prompts disabled:
 make TEST_MODE=1
 ```
 
-Remote server2 test build with updater prompts disabled:
+Production-endpoint smoke build with updater prompts disabled:
 
 ```powershell
 make TEST_MODE=2
 ```
 
-When `TEST_MODE=2`, successful builds are copied into the local web public directory with stable names:
+When `TEST_MODE=2`, successful builds remain in the client checkout with stable names:
 
-- `../Doodle-Server/public/builds/CollabDoodle-test-server2.3dsx`
-- `../Doodle-Server/public/builds/CollabDoodle-test-server2.cia` after `make cia TEST_MODE=2`
+- `CollabDoodle-test-production.3dsx`
+- `CollabDoodle-test-production.cia` after `make cia TEST_MODE=2`
 
-If that public directory is hosted by the server2 web instance, the FBI remote install URL can stay stable:
-
-```text
-https://server2.rpgwo.org/builds/CollabDoodle-test-server2.cia
-```
+The build does not copy these artifacts into the server tree or expose a public download. Treat them as local smoke-test outputs only.
 
 Override the realtime host for a one-off local build:
 
@@ -171,26 +165,19 @@ Override the realtime host for a one-off local build:
 make TEST_MODE=1 SERVER_WS_HOST=192.168.4.50
 ```
 
-Realtime and update endpoints can be overridden independently:
+The production-smoke endpoint can also be stated explicitly:
 
 ```powershell
-make TEST_MODE=0 SERVER_WS_HOST=staging.example.com SERVER_WS_PORT=443 SERVER_WS_PATH=/ws/3ds SERVER_WS_SECURE=1 SERVER_HTTPS_HOST=downloads.example.com SERVER_HTTPS_PORT=443
-```
-
-CIA updater test build using the test title ID but keeping update checks enabled:
-
-```powershell
-make TEST_MODE=2 DISABLE_UPDATER=0
-make cia TEST_MODE=2 DISABLE_UPDATER=0
+make TEST_MODE=2 SERVER_WS_HOST=doodle.7db.pw SERVER_WS_PORT=443 SERVER_WS_PATH=/ws/3ds SERVER_WS_SECURE=1
 ```
 
 `SERVER_WS_HOST`, `SERVER_WS_PORT`, `SERVER_WS_PATH`, and `SERVER_WS_SECURE` control drawing/presence networking. `SERVER_HTTPS_HOST` and `SERVER_HTTPS_PORT` control updater requests. The older `SERVER_HOST` convenience override remains supported and sets both hosts for existing test scripts; use the explicit variables when the realtime and updater hosts differ.
 
 `make verify-release-config TEST_MODE=0` verifies the updater-enable bit and both production endpoints in the linked binary. The build also records all compile-affecting profile values in `build/.build-config`, so switching between release, test, host, or updater settings triggers the required rebuild instead of reusing stale objects.
 
-The updater always uses TLS. If it is intentionally enabled for `TEST_MODE=1`, point `SERVER_HTTPS_HOST` and `SERVER_HTTPS_PORT` at a real HTTPS endpoint whose certificate matches the host; the default local port `3000` is intended for the plain local WebSocket server, not an insecure updater fallback.
+The updater always uses TLS. If it is intentionally enabled for `TEST_MODE=1`, point `SERVER_HTTPS_HOST` and `SERVER_HTTPS_PORT` at a real HTTPS endpoint whose certificate matches the host; the default local port `3000` is intended for the plain local WebSocket server, not an insecure updater fallback. `TEST_MODE=2` rejects attempts to enable its updater so a smoke build cannot accidentally exercise the production update channel.
 
-Client hello/version checks, SMDH metadata, and the top-screen version label use the same build settings. `CHAT_ENABLED` is currently off for public builds. Any non-zero `TEST_MODE` marks the build as a test build and uses the test CIA title ID. Test modes disable update prompts/downloads by default so they can be sent with `3dslink` without publishing a live update. Override with `DISABLE_UPDATER=0` only when intentionally testing against HTTPS. Test builds display labels such as `1.6.2-test1` or `1.6.2-test2`.
+Client hello/version checks, SMDH metadata, and the top-screen version label use the same build settings. `CHAT_ENABLED` is currently off for public builds. Any non-zero `TEST_MODE` marks the build as a test build and uses the test CIA title ID. Test modes disable update prompts/downloads by default so they can be sent with `3dslink` without publishing a live update. A local `TEST_MODE=1` build may override this with `DISABLE_UPDATER=0` only for intentional certificate-valid HTTPS testing; the production-smoke mode rejects that override. Test builds display labels such as `1.6.3-test1` or `1.6.3-test2`.
 
 ## Client Fixture Tests
 
@@ -268,6 +255,13 @@ When an update is available:
 
 Homebrew Launcher `.3dsx` apps do not currently support a reliable in-app relaunch of the freshly replaced file, so the final step is manual reopen.
 
+Production CIA builds encode a monotonically increasing TMD title version from
+the semantic app version (`major << 10 | minor << 4 | patch`). The CIA builder
+rejects components outside the format's `63.63.15` limits and verifies the
+finished package's title ID and title version. This allows an installed client
+to use AM's normal forward-upgrade path instead of attempting a same-version
+reinstall.
+
 ### Mandatory update acceptance before release
 
 Building `Doodle.cia` is not proof that the installed-CIA updater works. Before
@@ -290,18 +284,45 @@ announcement and fix the client under a new patch version.
 
 ### Protocol compatibility
 
-Version 1.6 keeps native protocol version `6`. Its hello advertises the additive `ui2-channel-info`, `ui2-presence-compact`, `ui2-ticket-cursor`, `draw-size-tenths`, `brush-feather`, and `brush-suite-v2` capabilities and may include the last successfully loaded channel as `preferredChannel`. Type-4 draw packets use the existing seven-byte draw header but encode the size byte in tenths (`45` means `4.5`); capability-gated type 5 uses that same layout and enables Feather. Type 1 remains the whole-size fallback packet. The expanded suite adds deterministic diamond, cross, and spray masks; unsupported peers receive circle or dither fallbacks as protocol hardening. Outdated released clients enter the blocking updater before normal canvas use, so the current client/server pair is the authoritative visual target. The client sends the points it actually rendered, so the server canvas and capable peers reproduce the same sparse stroke. Compact channel metadata, bounded/grouped presence with channel totals, compound ticket cursors (`updatedAt + id`), legacy channel-name arrays, and `beforeId` ticket requests remain supported.
+Version 1.6 keeps native protocol version `6`. Its hello advertises the additive `ui2-channel-info`, `ui2-presence-compact`, `ui2-ticket-cursor`, `draw-size-tenths`, `brush-feather`, `brush-suite-v2`, and `startup-telemetry-v1` capabilities and may include the last successfully loaded channel as `preferredChannel`. Type-4 draw packets use the existing seven-byte draw header but encode the size byte in tenths (`45` means `4.5`); capability-gated type 5 uses that same layout and enables Feather. Type 1 remains the whole-size fallback packet. The expanded suite adds deterministic diamond, cross, and spray masks; unsupported peers receive circle or dither fallbacks as protocol hardening. Outdated released clients enter the blocking updater before normal canvas use, so the current client/server pair is the authoritative visual target. The client sends the points it actually rendered, so the server canvas and capable peers reproduce the same sparse stroke. Compact channel metadata, bounded/grouped presence with channel totals, compound ticket cursors (`updatedAt + id`), legacy channel-name arrays, and `beforeId` ticket requests remain supported.
+
+The startup screen reports the current DNS, TCP, TLS, and WebSocket phase.
+After a capable server marks the initial canvas metadata with
+`startupTelemetry: true`, the client sends one bounded `canvasReady`
+acknowledgement containing transport, receive, inflate, apply, and total
+timings plus canvas dimensions and compressed byte count. Credentials,
+identity values, canvas pixels, and arbitrary client fields are never included.
+Older servers omit the marker, so the client sends no new control message and
+retains protocol-6 compatibility.
+
+Normal startup no longer rewrites an unchanged identity, rules version, or
+last-successful-channel setting. New credentials, recovery changes, backup
+codes, rules acceptance, and fallback identity repair are still persisted
+immediately; a failed identity write remains dirty and is retried on the next
+authoritative acknowledgement and at exit. A changed channel preference is debounced until after the first
+loaded canvas frame has been presented, and an equal settings image is not
+written again.
 
 Canvas metadata remains part of the existing protocol-6 compressed snapshot
 envelope, so channels may use different dimensions without a protocol bump.
 The client accepts at most 1920x1080, keeps a high-water canvas allocation when
 switching between sizes, and extends the snapshot deadline from 30 seconds by
 8 seconds per compressed MiB (up to 90 seconds). Large snapshots show their
-target dimensions while syncing. Going beyond this ceiling requires a
-chunked/tiled snapshot protocol instead of increasing the current whole-frame
-limits.
+target dimensions while syncing. The WebSocket reader drains up to 4 MiB of
+immediately available TLS records per worker pass and reserves the declared
+bounded frame size, avoiding the former 32 KiB-per-worker-cycle throttle while
+still servicing cancellation and outgoing traffic. The 1920x1080 ceiling is a fixed
+project limit; no tiled snapshot protocol is planned unless that requirement
+changes.
 
-Version `1.4.4` clients still connect over direct raw TCP and cannot use Cloudflare's HTTP/WebSocket proxy for realtime traffic. Keep the server's temporary legacy TCP bridge enabled only while that migration path is still required. Versions `1.5.0` and newer use WSS and HTTPS.
+Realtime TLS keeps certificate verification against the pinned 119-root
+Mozilla bundle. Successful TLS 1.2 sessions are cached only in memory for the
+same host and port, allowing a reconnect during the same app run to use an
+abbreviated handshake when the server accepts it; session secrets are never
+written to the SD card. TCP, TLS, and WebSocket-upgrade timeouts are separately
+bounded so a dead route does not consume the full Old 3DS TLS allowance.
+
+The retired `1.4.x` line used legacy raw-TCP infrastructure that is no longer part of the supported service. Public network support now begins at `1.5.0`, whose clients use verified WSS and HTTPS on the production backend. Older installations require a manual update to a current package.
 
 ## Repository Notes
 

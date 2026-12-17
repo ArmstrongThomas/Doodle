@@ -9,6 +9,7 @@ struct CanvasMeta {
     int height;
     int compressedSize;
     char channel[25];
+    bool startupTelemetry;
 };
 
 struct IdentityInfo {
@@ -159,6 +160,19 @@ public:
     static void buildHello(char *buffer, size_t size, const char *appId, const char *version, bool updaterSupported,
                            const char *deviceId, const char *deviceSecret, const char *hardwareId, const char *deviceModel,
                            const char *displayName, const char *packageType, const char *preferredChannel);
+    static void buildCanvasReady(char *buffer, size_t size, const char *channel,
+                                 int width, int height, int compressedBytes,
+                                 unsigned long long receiveMs,
+                                 unsigned long long inflateMs,
+                                 unsigned long long applyMs,
+                                 unsigned long long totalMs,
+                                 unsigned long long tlsInitMs,
+                                 unsigned long long dnsMs,
+                                 unsigned long long tcpMs,
+                                 unsigned long long tlsHandshakeMs,
+                                 unsigned long long websocketHandshakeMs,
+                                 unsigned long long transportTotalMs,
+                                 bool resumed);
     static void buildSwitchChannel(char *buffer, size_t size, const char *channel);
     static void buildGetCanvas(char *buffer, size_t size);
     static void buildSetDisplayName(char *buffer, size_t size, const char *displayName);

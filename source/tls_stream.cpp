@@ -33,6 +33,7 @@ namespace
 {
 const int SOC_IN_PROGRESS = -26;
 const char RNG_PERSONALIZATION[] = "CollabDoodle/TlsStream/1";
+const int CONNECT_CANCEL_POLL_MS = 100;
 
 bool g_initialized = false;
 bool g_sslcInitialized = false;
@@ -118,10 +119,33 @@ int remainingMilliseconds(u64 deadline)
     return remaining > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)remaining;
 }
 
-bool waitForSocket(int socketFd, bool writeReady, u64 deadline)
+uint32_t elapsedMilliseconds(u64 startedAt)
+{
+    u64 elapsed = osGetTime() - startedAt;
+    return elapsed > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)elapsed;
+}
+
+bool reportProgress(TlsStream::ConnectProgressCallback callback,
+                    TlsStream::ConnectPhase phase,
+                    const TlsStream::ConnectMetrics& metrics,
+                    void* userData)
+{
+    return !callback || callback(phase, metrics, userData);
+}
+
+bool waitForSocket(int socketFd, bool writeReady, u64 deadline,
+                   TlsStream::ConnectProgressCallback callback,
+                   TlsStream::ConnectPhase phase,
+                   const TlsStream::ConnectMetrics& metrics,
+                   void* userData)
 {
     for (;;)
     {
+        if (!reportProgress(callback, phase, metrics, userData))
+        {
+            errno = ECANCELED;
+            return false;
+        }
         int remaining = remainingMilliseconds(deadline);
         if (remaining <= 0)
         {
@@ -139,17 +163,15 @@ bool waitForSocket(int socketFd, bool writeReady, u64 deadline)
             FD_SET(socketFd, &readSet);
 
         timeval timeout;
-        timeout.tv_sec = remaining / 1000;
-        timeout.tv_usec = (remaining % 1000) * 1000;
+        int waitMs = remaining > CONNECT_CANCEL_POLL_MS ? CONNECT_CANCEL_POLL_MS : remaining;
+        timeout.tv_sec = waitMs / 1000;
+        timeout.tv_usec = (waitMs % 1000) * 1000;
         int result = select(socketFd + 1, writeReady ? NULL : &readSet,
                             writeReady ? &writeSet : NULL, NULL, &timeout);
         if (result > 0)
             return true;
         if (result == 0)
-        {
-            errno = ETIMEDOUT;
-            return false;
-        }
+            continue;
         if (errno != EINTR)
             return false;
     }
@@ -198,13 +220,22 @@ struct TlsStream::Impl
     mbedtls_ssl_config config;
     mbedtls_entropy_context entropy;
     mbedtls_ctr_drbg_context ctrDrbg;
+    mbedtls_ssl_session cachedSession;
+    bool sessionCached;
+    char sessionHost[254];
+    char sessionPort[8];
+    ConnectMetrics metrics;
 
-    Impl() : socketFd(-1), open(false), rngSeeded(false), entropySourceAdded(false)
+    Impl() : socketFd(-1), open(false), rngSeeded(false), entropySourceAdded(false),
+             sessionCached(false)
     {
         mbedtls_ssl_init(&ssl);
         mbedtls_ssl_config_init(&config);
         mbedtls_entropy_init(&entropy);
         mbedtls_ctr_drbg_init(&ctrDrbg);
+        mbedtls_ssl_session_init(&cachedSession);
+        sessionHost[0] = '\0';
+        sessionPort[0] = '\0';
     }
 
     ~Impl()
@@ -213,6 +244,22 @@ struct TlsStream::Impl
         mbedtls_ssl_config_free(&config);
         mbedtls_ctr_drbg_free(&ctrDrbg);
         mbedtls_entropy_free(&entropy);
+        mbedtls_ssl_session_free(&cachedSession);
+    }
+
+    void clearSession()
+    {
+        mbedtls_ssl_session_free(&cachedSession);
+        mbedtls_ssl_session_init(&cachedSession);
+        sessionCached = false;
+        memset(sessionHost, 0, sizeof(sessionHost));
+        memset(sessionPort, 0, sizeof(sessionPort));
+    }
+
+    bool sessionMatches(const char* host, const char* port) const
+    {
+        return sessionCached && strcmp(sessionHost, host) == 0 &&
+               strcmp(sessionPort, port) == 0;
     }
 
     void resetTls()
@@ -348,6 +395,13 @@ void TlsStream::shutdown()
 
 bool TlsStream::connect(const char* host, const char* port, int timeoutMs)
 {
+    return connect(host, port, timeoutMs, timeoutMs, NULL, NULL);
+}
+
+bool TlsStream::connect(const char* host, const char* port, int tcpTimeoutMs,
+                        int tlsHandshakeTimeoutMs, ConnectProgressCallback callback,
+                        void* userData)
+{
     lastError_[0] = '\0';
     if (!impl_)
     {
@@ -360,7 +414,10 @@ bool TlsStream::connect(const char* host, const char* port, int timeoutMs)
         copyError(lastError_, sizeof(lastError_), "TLS global state is not initialized");
         return false;
     }
-    if (!host || !host[0] || !port || !port[0] || timeoutMs <= 0)
+    impl_->metrics = ConnectMetrics();
+    if (!host || !host[0] || strlen(host) >= sizeof(impl_->sessionHost) ||
+        !port || !port[0] || strlen(port) >= sizeof(impl_->sessionPort) ||
+        tcpTimeoutMs <= 0 || tlsHandshakeTimeoutMs <= 0)
     {
         copyError(lastError_, sizeof(lastError_), "Invalid TLS connection parameters");
         return false;
@@ -368,7 +425,12 @@ bool TlsStream::connect(const char* host, const char* port, int timeoutMs)
     if (!impl_->seedRng(lastError_, sizeof(lastError_)))
         return false;
 
-    u64 deadline = deadlineFromNow(timeoutMs);
+    if (!reportProgress(callback, CONNECT_PHASE_DNS, impl_->metrics, userData))
+    {
+        copyError(lastError_, sizeof(lastError_), "TLS connection cancelled");
+        return false;
+    }
+    u64 phaseStartedAt = osGetTime();
     addrinfo hints;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;
@@ -376,6 +438,7 @@ bool TlsStream::connect(const char* host, const char* port, int timeoutMs)
 
     addrinfo* addresses = NULL;
     int resolveResult = getaddrinfo(host, port, &hints, &addresses);
+    impl_->metrics.dnsMs = elapsedMilliseconds(phaseStartedAt);
     if (resolveResult != 0)
     {
         snprintf(lastError_, sizeof(lastError_), "DNS lookup failed for %s: %s", host,
@@ -383,10 +446,18 @@ bool TlsStream::connect(const char* host, const char* port, int timeoutMs)
         return false;
     }
 
+    if (!reportProgress(callback, CONNECT_PHASE_TCP, impl_->metrics, userData))
+    {
+        freeaddrinfo(addresses);
+        copyError(lastError_, sizeof(lastError_), "TLS connection cancelled");
+        return false;
+    }
+    phaseStartedAt = osGetTime();
+    u64 tcpDeadline = deadlineFromNow(tcpTimeoutMs);
     int lastSocketError = ECONNREFUSED;
     for (addrinfo* address = addresses; address; address = address->ai_next)
     {
-        if (remainingMilliseconds(deadline) <= 0)
+        if (remainingMilliseconds(tcpDeadline) <= 0)
         {
             lastSocketError = ETIMEDOUT;
             break;
@@ -411,7 +482,8 @@ bool TlsStream::connect(const char* host, const char* port, int timeoutMs)
         bool connected = connectResult == 0;
         if (!connected && (connectResult == SOC_IN_PROGRESS || transientSocketError(errno)))
         {
-            if (waitForSocket(socketFd, true, deadline))
+            if (waitForSocket(socketFd, true, tcpDeadline, callback,
+                              CONNECT_PHASE_TCP, impl_->metrics, userData))
             {
                 int socketError = 0;
                 socklen_t socketErrorLength = sizeof(socketError);
@@ -441,9 +513,15 @@ bool TlsStream::connect(const char* host, const char* port, int timeoutMs)
         break;
     }
     freeaddrinfo(addresses);
+    impl_->metrics.tcpMs = elapsedMilliseconds(phaseStartedAt);
 
     if (impl_->socketFd < 0)
     {
+        if (lastSocketError == ECANCELED)
+        {
+            copyError(lastError_, sizeof(lastError_), "TLS connection cancelled");
+            return false;
+        }
         snprintf(lastError_, sizeof(lastError_), "TCP connection to %s:%s failed: %d %s",
                  host, port, lastSocketError, strerror(lastSocketError));
         return false;
@@ -459,12 +537,23 @@ bool TlsStream::connect(const char* host, const char* port, int timeoutMs)
         mbedtls_ssl_conf_rng(&impl_->config, mbedtls_ctr_drbg_random, &impl_->ctrDrbg);
         mbedtls_ssl_conf_ciphersuites(&impl_->config, ALLOWED_CIPHERSUITES);
         mbedtls_ssl_conf_groups(&impl_->config, ALLOWED_GROUPS);
+        mbedtls_ssl_conf_session_tickets(&impl_->config,
+                                         MBEDTLS_SSL_SESSION_TICKETS_ENABLED);
         mbedtls_ssl_conf_min_tls_version(&impl_->config, MBEDTLS_SSL_VERSION_TLS1_2);
         mbedtls_ssl_conf_max_tls_version(&impl_->config, MBEDTLS_SSL_VERSION_TLS1_2);
         result = mbedtls_ssl_setup(&impl_->ssl, &impl_->config);
     }
     if (result == 0)
         result = mbedtls_ssl_set_hostname(&impl_->ssl, host);
+    bool resumeAttempted = false;
+    if (result == 0 && impl_->sessionMatches(host, port))
+    {
+        int sessionResult = mbedtls_ssl_set_session(&impl_->ssl, &impl_->cachedSession);
+        if (sessionResult == 0)
+            resumeAttempted = true;
+        else
+            impl_->clearSession();
+    }
     if (result != 0)
     {
         formatMbedError(lastError_, sizeof(lastError_), "TLS setup failed", result);
@@ -473,6 +562,14 @@ bool TlsStream::connect(const char* host, const char* port, int timeoutMs)
     }
 
     mbedtls_ssl_set_bio(&impl_->ssl, &impl_->socketFd, socketSend, socketReceive, NULL);
+    if (!reportProgress(callback, CONNECT_PHASE_TLS_HANDSHAKE, impl_->metrics, userData))
+    {
+        copyError(lastError_, sizeof(lastError_), "TLS connection cancelled");
+        close();
+        return false;
+    }
+    phaseStartedAt = osGetTime();
+    u64 tlsDeadline = deadlineFromNow(tlsHandshakeTimeoutMs);
     for (;;)
     {
         result = mbedtls_ssl_handshake(&impl_->ssl);
@@ -486,28 +583,82 @@ bool TlsStream::connect(const char* host, const char* port, int timeoutMs)
             else
                 formatMbedError(lastError_, sizeof(lastError_), "TLS handshake failed", result);
             close();
+            if (resumeAttempted)
+                impl_->clearSession();
             return false;
         }
-        if (!waitForSocket(impl_->socketFd, result == MBEDTLS_ERR_SSL_WANT_WRITE, deadline))
+        if (!waitForSocket(impl_->socketFd, result == MBEDTLS_ERR_SSL_WANT_WRITE,
+                           tlsDeadline, callback, CONNECT_PHASE_TLS_HANDSHAKE,
+                           impl_->metrics, userData))
         {
-            snprintf(lastError_, sizeof(lastError_),
-                     "TLS handshake timed out at state %d",
-                     impl_->ssl.MBEDTLS_PRIVATE(state));
+            bool cancelled = errno == ECANCELED;
+            if (cancelled)
+                copyError(lastError_, sizeof(lastError_), "TLS connection cancelled");
+            else if (errno == ETIMEDOUT)
+                snprintf(lastError_, sizeof(lastError_),
+                         "TLS handshake timed out at state %d",
+                         impl_->ssl.MBEDTLS_PRIVATE(state));
+            else
+                snprintf(lastError_, sizeof(lastError_),
+                         "TLS handshake socket wait failed: %d %s",
+                         errno, strerror(errno));
             close();
+            if (resumeAttempted && !cancelled)
+                impl_->clearSession();
             return false;
         }
     }
+    impl_->metrics.tlsHandshakeMs = elapsedMilliseconds(phaseStartedAt);
 
     uint32_t verifyFlags = mbedtls_ssl_get_verify_result(&impl_->ssl);
     if (verifyFlags != 0)
     {
         formatVerifyError(lastError_, sizeof(lastError_), verifyFlags);
         close();
+        // Never offer a cached session again after certificate verification
+        // reports a failure. A resumed session carries the prior verification
+        // result, so retaining it would turn every retry into the same failure.
+        impl_->clearSession();
         return false;
     }
 
+    mbedtls_ssl_session negotiatedSession;
+    mbedtls_ssl_session_init(&negotiatedSession);
+    int sessionResult = mbedtls_ssl_get_session(&impl_->ssl, &negotiatedSession);
+    if (sessionResult == 0)
+    {
+        impl_->metrics.resumed = resumeAttempted &&
+            impl_->cachedSession.MBEDTLS_PRIVATE(ciphersuite) ==
+                negotiatedSession.MBEDTLS_PRIVATE(ciphersuite) &&
+            memcmp(impl_->cachedSession.MBEDTLS_PRIVATE(master),
+                   negotiatedSession.MBEDTLS_PRIVATE(master),
+                   sizeof(negotiatedSession.MBEDTLS_PRIVATE(master))) == 0;
+        impl_->clearSession();
+        if (mbedtls_ssl_get_session(&impl_->ssl, &impl_->cachedSession) == 0)
+        {
+            impl_->sessionCached = true;
+            snprintf(impl_->sessionHost, sizeof(impl_->sessionHost), "%s", host);
+            snprintf(impl_->sessionPort, sizeof(impl_->sessionPort), "%s", port);
+        }
+    }
+    else
+        impl_->clearSession();
+    mbedtls_ssl_session_free(&negotiatedSession);
+
     impl_->open = true;
+    if (!reportProgress(callback, CONNECT_PHASE_TLS_HANDSHAKE, impl_->metrics, userData))
+    {
+        copyError(lastError_, sizeof(lastError_), "TLS connection cancelled");
+        close();
+        return false;
+    }
     return true;
+}
+
+const TlsStream::ConnectMetrics& TlsStream::connectMetrics() const
+{
+    static const ConnectMetrics empty;
+    return impl_ ? impl_->metrics : empty;
 }
 
 TlsStream::IoResult TlsStream::read(void* buffer, size_t capacity, size_t& bytesRead)

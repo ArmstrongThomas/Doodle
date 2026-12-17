@@ -12,6 +12,36 @@
 class WebSocketClient
 {
 public:
+    enum ConnectPhase
+    {
+        CONNECT_PHASE_DNS,
+        CONNECT_PHASE_TCP,
+        CONNECT_PHASE_TLS_HANDSHAKE,
+        CONNECT_PHASE_WEBSOCKET_HANDSHAKE
+    };
+
+    struct ConnectMetrics
+    {
+        uint32_t dnsMs;
+        uint32_t tcpMs;
+        uint32_t tlsHandshakeMs;
+        uint32_t websocketHandshakeMs;
+        uint32_t transportTotalMs;
+        bool resumed;
+
+        ConnectMetrics()
+            : dnsMs(0), tcpMs(0), tlsHandshakeMs(0),
+              websocketHandshakeMs(0), transportTotalMs(0), resumed(false)
+        {
+        }
+    };
+
+    // Returning false cancels a connection attempt. The callback runs on the
+    // network worker and must not block.
+    typedef bool (*ConnectProgressCallback)(ConnectPhase phase,
+                                            const ConnectMetrics& metrics,
+                                            void* userData);
+
     enum MessageType
     {
         MESSAGE_TEXT,
@@ -28,7 +58,9 @@ public:
     ~WebSocketClient();
 
     bool connect(const char *host, const char *port, const char *path, bool secure,
-                 int connectTimeoutMs = 8000);
+                 int tcpTimeoutMs = 8000, int tlsHandshakeTimeoutMs = 30000,
+                 int websocketHandshakeTimeoutMs = 8000,
+                 ConnectProgressCallback callback = NULL, void *userData = NULL);
     void close(uint16_t code = 1000);
     bool isConnected() const;
     const char *lastError() const;
@@ -37,6 +69,7 @@ public:
     bool sendBinary(const void *payload, size_t length);
     bool update();
     bool pollMessage(Message &message);
+    const ConnectMetrics &connectMetrics() const;
 
 private:
     WebSocketClient(const WebSocketClient &);
@@ -61,6 +94,10 @@ private:
     uint32_t pingSequence;
     uint64_t lastPingAt;
     uint64_t pongDeadline;
+    ConnectMetrics metrics;
+    ConnectProgressCallback connectCallback;
+    void *connectCallbackData;
+    uint64_t connectStartedAt;
 
     std::vector<uint8_t> receiveBuffer;
     std::deque<std::vector<uint8_t> > sendFrames;
@@ -76,6 +113,10 @@ private:
     StreamResult streamRead(void *buffer, size_t capacity, size_t &received);
     StreamResult streamWrite(const void *buffer, size_t length, size_t &written);
     bool performHandshake(const char *host, const char *port, const char *path, int timeoutMs);
+    bool reportConnectProgress(ConnectPhase phase);
+    static bool reportTlsProgress(TlsStream::ConnectPhase phase,
+                                  const TlsStream::ConnectMetrics &metrics,
+                                  void *userData);
     bool queueFrame(uint8_t opcode, const void *payload, size_t length);
     bool flushOutgoing();
     bool parseAvailableFrames();

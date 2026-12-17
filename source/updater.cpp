@@ -828,8 +828,6 @@ static UpdateDownloadResult installCiaFromFile(const char *ciaPath, unsigned lon
 
     Handle ciaHandle = 0;
     ret = AM_StartCiaInstall(media, &ciaHandle);
-    if (R_FAILED(ret))
-        ret = AM_StartCiaInstallOverwrite(&ciaHandle, media);
 
     if (R_FAILED(ret))
     {
@@ -893,8 +891,6 @@ static UpdateDownloadResult installCiaFromFile(const char *ciaPath, unsigned lon
     }
 
     ret = AM_FinishCiaInstall(ciaHandle);
-    if (R_FAILED(ret))
-        AM_CancelCIAInstall(ciaHandle);
     amExit();
     if (R_FAILED(ret))
     {

@@ -22,14 +22,25 @@ static const size_t HANDSHAKE_LIMIT = 8192;
 static const size_t SEND_QUEUE_LIMIT = 64 * 1024;
 static const size_t CONTROL_FRAME_RESERVE = 131;
 static const size_t MESSAGE_LIMIT = 10 * 1024 * 1024;
+// Drain large snapshots with very little scheduler overhead, but still return
+// to the network worker during a sustained inbound stream so it can publish
+// messages, service outgoing traffic, and observe cancellation.
+static const size_t READ_DRAIN_BUDGET = 4 * 1024 * 1024;
 static const size_t MESSAGE_QUEUE_LIMIT = 12 * 1024 * 1024;
 static const char *WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 static const int SOC_IN_PROGRESS = -26;
+static const int CONNECT_CANCEL_POLL_MS = 100;
 // The server also sends heartbeats, but a client-side deadline is required for
 // Wi-Fi/NAT failures where the local TCP socket remains logically open and no
 // reset can make it back to the console.
 static const u64 HEARTBEAT_INTERVAL_MS = 15000;
 static const u64 HEARTBEAT_TIMEOUT_MS = 15000;
+
+static uint32_t elapsedMilliseconds(u64 startedAt)
+{
+    u64 elapsed = osGetTime() - startedAt;
+    return elapsed > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)elapsed;
+}
 
 static u32 rotateLeft(u32 value, unsigned int bits)
 {
@@ -343,6 +354,7 @@ static bool validateHandshake(const std::vector<uint8_t> &response, size_t heade
 WebSocketClient::WebSocketClient()
     : plainSocket(-1), secureTransport(true), connected(false), closeSent(false), awaitingPong(false),
       pingSequence(0), lastPingAt(0), pongDeadline(0),
+      connectCallback(NULL), connectCallbackData(NULL), connectStartedAt(0),
       sendOffset(0), queuedSendBytes(0), fragmentOpcode(0), queuedMessageBytes(0)
 {
     errorText[0] = '\0';
@@ -364,8 +376,45 @@ const char *WebSocketClient::lastError() const
     return errorText[0] ? errorText : "network error";
 }
 
+const WebSocketClient::ConnectMetrics &WebSocketClient::connectMetrics() const
+{
+    return metrics;
+}
+
+bool WebSocketClient::reportConnectProgress(ConnectPhase phase)
+{
+    if (connectStartedAt != 0)
+        metrics.transportTotalMs = elapsedMilliseconds(connectStartedAt);
+    if (!connectCallback || connectCallback(phase, metrics, connectCallbackData))
+        return true;
+    setError("WebSocket connection cancelled");
+    return false;
+}
+
+bool WebSocketClient::reportTlsProgress(TlsStream::ConnectPhase phase,
+                                        const TlsStream::ConnectMetrics &tlsMetrics,
+                                        void *userData)
+{
+    WebSocketClient *client = static_cast<WebSocketClient *>(userData);
+    if (!client)
+        return false;
+    client->metrics.dnsMs = tlsMetrics.dnsMs;
+    client->metrics.tcpMs = tlsMetrics.tcpMs;
+    client->metrics.tlsHandshakeMs = tlsMetrics.tlsHandshakeMs;
+    client->metrics.resumed = tlsMetrics.resumed;
+    ConnectPhase websocketPhase = CONNECT_PHASE_DNS;
+    if (phase == TlsStream::CONNECT_PHASE_TCP)
+        websocketPhase = CONNECT_PHASE_TCP;
+    else if (phase == TlsStream::CONNECT_PHASE_TLS_HANDSHAKE)
+        websocketPhase = CONNECT_PHASE_TLS_HANDSHAKE;
+    return client->reportConnectProgress(websocketPhase);
+}
+
 bool WebSocketClient::connectPlain(const char *host, const char *port, int timeoutMs)
 {
+    if (!reportConnectProgress(CONNECT_PHASE_DNS))
+        return false;
+    u64 phaseStartedAt = osGetTime();
     addrinfo hints;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;
@@ -373,15 +422,25 @@ bool WebSocketClient::connectPlain(const char *host, const char *port, int timeo
     hints.ai_protocol = IPPROTO_TCP;
     addrinfo *addresses = NULL;
     int lookup = getaddrinfo(host, port, &hints, &addresses);
+    metrics.dnsMs = elapsedMilliseconds(phaseStartedAt);
     if (lookup != 0 || !addresses)
     {
         setError("DNS lookup failed");
         return false;
     }
 
+    if (!reportConnectProgress(CONNECT_PHASE_TCP))
+    {
+        freeaddrinfo(addresses);
+        return false;
+    }
+    phaseStartedAt = osGetTime();
+    u64 deadline = osGetTime() + (u64)timeoutMs;
     bool didConnect = false;
     for (addrinfo *address = addresses; address; address = address->ai_next)
     {
+        if (osGetTime() >= deadline || !reportConnectProgress(CONNECT_PHASE_TCP))
+            break;
         int candidate = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
         if (candidate < 0)
             continue;
@@ -396,19 +455,33 @@ bool WebSocketClient::connectPlain(const char *host, const char *port, int timeo
             didConnect = true;
         else if (result == SOC_IN_PROGRESS || errno == SOC_IN_PROGRESS || errno == EINPROGRESS || errno == EWOULDBLOCK)
         {
-            fd_set writeSet;
-            FD_ZERO(&writeSet);
-            FD_SET(candidate, &writeSet);
-            timeval timeout;
-            timeout.tv_sec = timeoutMs / 1000;
-            timeout.tv_usec = (timeoutMs % 1000) * 1000;
-            result = select(candidate + 1, NULL, &writeSet, NULL, &timeout);
-            if (result > 0 && FD_ISSET(candidate, &writeSet))
+            while (!didConnect && osGetTime() < deadline)
             {
-                int socketError = 0;
-                socklen_t errorLength = sizeof(socketError);
-                didConnect = getsockopt(candidate, SOL_SOCKET, SO_ERROR, &socketError, &errorLength) == 0 &&
-                             (socketError == 0 || socketError == EISCONN || socketError == SOC_IN_PROGRESS);
+                if (!reportConnectProgress(CONNECT_PHASE_TCP))
+                    break;
+                u64 remaining = deadline - osGetTime();
+                int waitMs = remaining > (u64)CONNECT_CANCEL_POLL_MS
+                                 ? CONNECT_CANCEL_POLL_MS
+                                 : (int)remaining;
+                fd_set writeSet;
+                FD_ZERO(&writeSet);
+                FD_SET(candidate, &writeSet);
+                timeval timeout;
+                timeout.tv_sec = waitMs / 1000;
+                timeout.tv_usec = (waitMs % 1000) * 1000;
+                result = select(candidate + 1, NULL, &writeSet, NULL, &timeout);
+                if (result > 0 && FD_ISSET(candidate, &writeSet))
+                {
+                    int socketError = 0;
+                    socklen_t errorLength = sizeof(socketError);
+                    didConnect = getsockopt(candidate, SOL_SOCKET, SO_ERROR,
+                                            &socketError, &errorLength) == 0 &&
+                                 (socketError == 0 || socketError == EISCONN ||
+                                  socketError == SOC_IN_PROGRESS);
+                    break;
+                }
+                if (result < 0 && errno != EINTR)
+                    break;
             }
         }
         if (didConnect)
@@ -421,8 +494,12 @@ bool WebSocketClient::connectPlain(const char *host, const char *port, int timeo
         ::close(candidate);
     }
     freeaddrinfo(addresses);
+    metrics.tcpMs = elapsedMilliseconds(phaseStartedAt);
     if (!didConnect)
-        setError("TCP connect failed");
+    {
+        if (!errorText[0])
+            setError(osGetTime() >= deadline ? "TCP connect timeout" : "TCP connect failed");
+    }
     return didConnect;
 }
 
@@ -500,7 +577,11 @@ WebSocketClient::StreamResult WebSocketClient::streamWrite(const void *buffer, s
     return STREAM_ERROR;
 }
 
-bool WebSocketClient::connect(const char *host, const char *port, const char *path, bool secure, int connectTimeoutMs)
+bool WebSocketClient::connect(const char *host, const char *port, const char *path,
+                              bool secure, int tcpTimeoutMs,
+                              int tlsHandshakeTimeoutMs,
+                              int websocketHandshakeTimeoutMs,
+                              ConnectProgressCallback callback, void *userData)
 {
     closeStream();
     receiveBuffer.clear();
@@ -516,42 +597,47 @@ bool WebSocketClient::connect(const char *host, const char *port, const char *pa
     lastPingAt = 0;
     pongDeadline = 0;
     errorText[0] = '\0';
+    metrics = ConnectMetrics();
+    connectCallback = callback;
+    connectCallbackData = userData;
+    connectStartedAt = osGetTime();
     secureTransport = secure;
-    if (!isSafeRequestValue(host, 253) || !isSafeRequestValue(port, 7) || !isSafeRequestValue(path, 255) || path[0] != '/')
+    if (!isSafeRequestValue(host, 253) || !isSafeRequestValue(port, 7) ||
+        !isSafeRequestValue(path, 255) || path[0] != '/' || tcpTimeoutMs <= 0 ||
+        websocketHandshakeTimeoutMs <= 0 || (secure && tlsHandshakeTimeoutMs <= 0))
     {
         setError("invalid WebSocket address");
         return false;
     }
-    u64 connectDeadline = osGetTime() + (u64)connectTimeoutMs;
-    bool streamConnected = secureTransport ? tlsStream.connect(host, port, connectTimeoutMs)
-                                           : connectPlain(host, port, connectTimeoutMs);
+    bool streamConnected = secureTransport
+                               ? tlsStream.connect(host, port, tcpTimeoutMs,
+                                                   tlsHandshakeTimeoutMs,
+                                                   reportTlsProgress, this)
+                               : connectPlain(host, port, tcpTimeoutMs);
     if (!streamConnected)
     {
         if (secureTransport)
             setError(tlsStream.lastError());
+        metrics.transportTotalMs = elapsedMilliseconds(connectStartedAt);
         closeStream();
         return false;
     }
-    u64 now = osGetTime();
-    if (now >= connectDeadline)
-    {
-        setError("WebSocket connection timeout");
-        closeStream();
-        return false;
-    }
-    int handshakeTimeoutMs = (int)(connectDeadline - now);
-    if (!performHandshake(host, port, path, handshakeTimeoutMs))
+    if (!performHandshake(host, port, path, websocketHandshakeTimeoutMs))
     {
         closeStream();
         return false;
     }
     connected = true;
     lastPingAt = osGetTime();
+    metrics.transportTotalMs = elapsedMilliseconds(connectStartedAt);
     return true;
 }
 
 bool WebSocketClient::performHandshake(const char *host, const char *port, const char *path, int timeoutMs)
 {
+    if (!reportConnectProgress(CONNECT_PHASE_WEBSOCKET_HANDSHAKE))
+        return false;
+    u64 phaseStartedAt = osGetTime();
     uint8_t nonce[16];
     char websocketKey[32];
     if (!tlsStream.randomBytes(nonce, sizeof(nonce)) ||
@@ -594,6 +680,9 @@ bool WebSocketClient::performHandshake(const char *host, const char *port, const
     size_t sent = 0;
     while (sent < (size_t)requestLength)
     {
+        metrics.websocketHandshakeMs = elapsedMilliseconds(phaseStartedAt);
+        if (!reportConnectProgress(CONNECT_PHASE_WEBSOCKET_HANDSHAKE))
+            return false;
         size_t written = 0;
         StreamResult result = streamWrite(request + sent, (size_t)requestLength - sent, written);
         if (result == STREAM_OK && written > 0)
@@ -620,6 +709,9 @@ bool WebSocketClient::performHandshake(const char *host, const char *port, const
     size_t headerEnd = 0;
     while (!headerEnd)
     {
+        metrics.websocketHandshakeMs = elapsedMilliseconds(phaseStartedAt);
+        if (!reportConnectProgress(CONNECT_PHASE_WEBSOCKET_HANDSHAKE))
+            return false;
         uint8_t chunk[1024];
         size_t received = 0;
         StreamResult result = streamRead(chunk, sizeof(chunk), received);
@@ -656,6 +748,9 @@ bool WebSocketClient::performHandshake(const char *host, const char *port, const
     }
     if (response.size() > headerEnd)
         receiveBuffer.insert(receiveBuffer.end(), response.begin() + headerEnd, response.end());
+    metrics.websocketHandshakeMs = elapsedMilliseconds(phaseStartedAt);
+    if (!reportConnectProgress(CONNECT_PHASE_WEBSOCKET_HANDSHAKE))
+        return false;
     return true;
 }
 
@@ -847,11 +942,20 @@ bool WebSocketClient::parseAvailableFrames()
         bool control = (opcode & 0x08) != 0;
         if (control && (!finalFrame || payloadLength > 125))
             return failProtocol("invalid WebSocket control frame", 1002);
-        if (payloadLength > SIZE_MAX - headerLength || receiveBuffer.size() < headerLength + (size_t)payloadLength)
+        if (payloadLength > SIZE_MAX - headerLength)
+            return failProtocol("invalid WebSocket length", 1002);
+        size_t completeLength = headerLength + (size_t)payloadLength;
+        if (receiveBuffer.size() < completeLength)
+        {
+            // Once the extended header is available, reserve the exact frame
+            // size. This avoids repeated geometric reallocations (and their
+            // temporary peak memory) for a dense 1920x1080 snapshot.
+            if (completeLength >= 64 * 1024 && receiveBuffer.capacity() < completeLength)
+                receiveBuffer.reserve(completeLength);
             return true;
+        }
 
         const uint8_t *payload = receiveBuffer.data() + headerLength;
-        size_t completeLength = headerLength + (size_t)payloadLength;
         if (opcode == 0x08)
         {
             if (payloadLength == 1)
@@ -954,7 +1058,8 @@ bool WebSocketClient::update()
         return false;
 
     uint8_t chunk[8192];
-    for (int reads = 0; reads < 4 && connected; reads++)
+    size_t drainedBytes = 0;
+    while (connected && drainedBytes < READ_DRAIN_BUDGET)
     {
         size_t received = 0;
         StreamResult result = streamRead(chunk, sizeof(chunk), received);
@@ -963,6 +1068,7 @@ bool WebSocketClient::update()
             if (receiveBuffer.size() + received > MESSAGE_LIMIT + 14)
                 return failProtocol("WebSocket receive buffer full", 1009);
             receiveBuffer.insert(receiveBuffer.end(), chunk, chunk + received);
+            drainedBytes += received;
             if (!parseAvailableFrames())
                 return false;
             continue;

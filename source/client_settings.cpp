@@ -658,10 +658,14 @@ bool setLastSuccessfulChannel(ClientSettings &settings, const char *channel)
         return false;
     if (!*channel)
     {
+        if (!settings.lastSuccessfulChannel[0])
+            return false;
         settings.lastSuccessfulChannel[0] = '\0';
         return true;
     }
     if (!isChannelValid(channel))
+        return false;
+    if (strcmp(settings.lastSuccessfulChannel, channel) == 0)
         return false;
     snprintf(settings.lastSuccessfulChannel,
              sizeof(settings.lastSuccessfulChannel), "%s", channel);

@@ -10,7 +10,21 @@ param(
 $ErrorActionPreference = 'Stop'
 
 if ($TestMode -notin @(0, 1, 2)) {
-    throw "TestMode must be 0 (production), 1 (local test), or 2 (remote test)."
+    throw "TestMode must be 0 (production), 1 (local test), or 2 (production smoke)."
+}
+
+if ($AppVersion -notmatch '^(\d+)\.(\d+)\.(\d+)$') {
+    throw "AppVersion must contain exactly three numeric components: $AppVersion"
+}
+$versionMajor = [int]$Matches[1]
+$versionMinor = [int]$Matches[2]
+$versionPatch = [int]$Matches[3]
+if ($versionMajor -gt 63 -or $versionMinor -gt 63 -or $versionPatch -gt 15) {
+    throw "AppVersion exceeds the CIA title-version limits (63.63.15): $AppVersion"
+}
+$titleVersion = ($versionMajor -shl 10) -bor ($versionMinor -shl 4) -bor $versionPatch
+if ($TestMode -eq 0 -and $titleVersion -le 0) {
+    throw 'Production CIA title version must be greater than zero.'
 }
 
 if ($TestMode -eq 0) {
@@ -44,6 +58,88 @@ function Assert-SmdhMetadata {
             throw "$Label contains stale test metadata '$forbidden': $Path"
         }
     }
+}
+
+function Read-BigEndianUInt16 {
+    param([byte[]]$Bytes, [int]$Offset)
+    return [uint16]((([uint16]$Bytes[$Offset]) -shl 8) -bor $Bytes[$Offset + 1])
+}
+
+function Read-BigEndianUInt32 {
+    param([byte[]]$Bytes, [int]$Offset)
+    [uint64]$value = 0
+    for ($i = 0; $i -lt 4; $i++) {
+        $value = ($value -shl 8) -bor $Bytes[$Offset + $i]
+    }
+    return [uint32]$value
+}
+
+function Read-BigEndianUInt64 {
+    param([byte[]]$Bytes, [int]$Offset)
+    [uint64]$value = 0
+    for ($i = 0; $i -lt 8; $i++) {
+        $value = ($value -shl 8) -bor $Bytes[$Offset + $i]
+    }
+    return $value
+}
+
+function Align-CiaSection {
+    param([uint64]$Value)
+    return [uint64]([Math]::Floor(($Value + 0x3f) / 0x40) * 0x40)
+}
+
+function Assert-CiaIdentity {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][uint64]$ExpectedTitleId,
+        [Parameter(Mandatory = $true)][uint16]$ExpectedTitleVersion
+    )
+
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    if ($bytes.Length -lt 0x20) {
+        throw "CIA header is truncated: $Path"
+    }
+
+    [uint64]$headerSize = [BitConverter]::ToUInt32($bytes, 0x00)
+    [uint64]$certSize = [BitConverter]::ToUInt32($bytes, 0x08)
+    [uint64]$ticketSize = [BitConverter]::ToUInt32($bytes, 0x0c)
+    [uint64]$tmdSize = [BitConverter]::ToUInt32($bytes, 0x10)
+    [uint64]$certOffset = Align-CiaSection $headerSize
+    [uint64]$ticketOffset = Align-CiaSection ($certOffset + $certSize)
+    [uint64]$tmdOffset = Align-CiaSection ($ticketOffset + $ticketSize)
+    if ($tmdSize -lt 0x1de -or $tmdOffset + $tmdSize -gt $bytes.Length) {
+        throw "CIA TMD section is invalid: $Path"
+    }
+
+    $signatureType = Read-BigEndianUInt32 $bytes ([int]$tmdOffset)
+    $signatureBlockSize = switch ($signatureType) {
+        0x00010000 { 0x240 }
+        0x00010001 { 0x140 }
+        0x00010002 { 0x080 }
+        0x00010003 { 0x240 }
+        0x00010004 { 0x140 }
+        0x00010005 { 0x080 }
+        default { throw ('Unsupported CIA TMD signature type 0x{0:X8}' -f $signatureType) }
+    }
+    $bodyOffset = [int]($tmdOffset + $signatureBlockSize)
+    $tmdEnd = [uint64]($tmdOffset + $tmdSize)
+    if ($bodyOffset + 0xa0 -gt $tmdEnd) {
+        throw "CIA TMD body is truncated: $Path"
+    }
+
+    $actualTitleId = Read-BigEndianUInt64 $bytes ($bodyOffset + 0x4c)
+    $actualTitleVersion = Read-BigEndianUInt16 $bytes ($bodyOffset + 0x9c)
+    $contentCount = Read-BigEndianUInt16 $bytes ($bodyOffset + 0x9e)
+    if ($actualTitleId -ne $ExpectedTitleId) {
+        throw ('CIA title ID mismatch: got 0x{0:X16}, expected 0x{1:X16}' -f $actualTitleId, $ExpectedTitleId)
+    }
+    if ($actualTitleVersion -ne $ExpectedTitleVersion) {
+        throw "CIA title version mismatch: got $actualTitleVersion, expected $ExpectedTitleVersion"
+    }
+    if ($contentCount -le 0) {
+        throw 'CIA TMD contains no content records.'
+    }
+    Write-Host ('Verified CIA identity: title=0x{0:X16} version={1}' -f $actualTitleId, $actualTitleVersion)
 }
 
 $makerom = Get-Command makerom.exe -ErrorAction SilentlyContinue
@@ -91,7 +187,7 @@ $forbiddenProductionMetadata = @(
     'Test 1 build',
     'Test 2 build',
     'Local test build',
-    'server2.rpgwo.org'
+    'Production smoke'
 )
 
 Assert-SmdhMetadata `
@@ -119,7 +215,7 @@ $fontSub = New-Object System.Drawing.Font 'Arial', 12, ([System.Drawing.FontStyl
 $brushWhite = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(245, 248, 250))
 $brushAccent = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(94, 234, 212))
 $bannerTitle = if ($TestMode -eq 0) { 'Collab Doodle' } else { "Collab Doodle T$TestMode" }
-$bannerSubtitle = if ($TestMode -eq 0) { 'doodle.7db.pw' } elseif ($TestMode -eq 1) { 'Local test build' } else { 'server2 test build' }
+$bannerSubtitle = if ($TestMode -eq 0) { 'doodle.7db.pw' } elseif ($TestMode -eq 1) { 'Local test build' } else { 'Production smoke' }
 $graphics.DrawString($bannerTitle, $fontTitle, $brushWhite, 18, 26)
 $graphics.DrawString("v$AppVersion", $fontSub, $brushAccent, 20, 66)
 $graphics.DrawString($bannerSubtitle, $fontSub, $brushWhite, 20, 88)
@@ -174,6 +270,7 @@ Assert-SmdhMetadata `
 & $makerom.Source `
     -f cia `
     -target t `
+    -ver $titleVersion `
     -exefslogo `
     -o $cia `
     -elf $elf `
@@ -190,5 +287,14 @@ Assert-SmdhMetadata `
     -Label 'CIA package' `
     -ExpectedText @($AppTitle, $AppDescription) `
     -ForbiddenText $(if ($TestMode -eq 0) { $forbiddenProductionMetadata } else { @() })
+
+$expectedTitleId = if ($TestMode -eq 1) {
+    [uint64]0x000400000CE47600
+} elseif ($TestMode -eq 2) {
+    [uint64]0x000400000CE47700
+} else {
+    [uint64]0x000400000CE47500
+}
+Assert-CiaIdentity -Path $cia -ExpectedTitleId $expectedTitleId -ExpectedTitleVersion $titleVersion
 
 Write-Host "Built CIA: $cia"

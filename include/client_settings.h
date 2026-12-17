@@ -103,6 +103,7 @@ BindingEditResult editClientBinding(ClientSettings &settings, InputAction action
                                     BindingConflictPolicy policy,
                                     BindingConflict *conflict);
 
+// Returns true only when a valid channel changes the stored preference.
 bool setLastSuccessfulChannel(ClientSettings &settings, const char *channel);
 bool clientSettingsAreValid(const ClientSettings &settings);
 bool clientSettingsEqual(const ClientSettings &left, const ClientSettings &right);

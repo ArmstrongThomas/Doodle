@@ -44,21 +44,18 @@ DATA		:=	data
 INCLUDES	:=	include vendor/mbedtls/include
 GRAPHICS	:=	gfx
 GFXBUILD	:=	$(BUILD)
-APP_VERSION	?=	1.6.2
+APP_VERSION	?=	1.6.3
 CHAT_ENABLED	?=	0
 TEST_MODE	?=	0
 LOCAL_SERVER_HOST	?=	192.168.1.46
-REMOTE_TEST_SERVER_HOST	?=	server2.rpgwo.org
 LIVE_SERVER_HOST	?=	doodle.7db.pw
 LIVE_SERVER_WS_PORT	?=	443
 LIVE_SERVER_WS_PATH	?=	/ws/3ds
 LIVE_SERVER_HTTPS_PORT	?=	443
 LOCAL_SERVER_PORT	?=	3000
-REMOTE_TEST_SERVER_HTTPS_PORT	?=	443
-PUBLIC_BUILD_DIR	?=	$(CURDIR)/../Doodle-Server/public/builds
 
 ifeq ($(filter $(TEST_MODE),0 1 2),)
-$(error TEST_MODE must be 0 (release), 1 (local test), or 2 (remote test))
+$(error TEST_MODE must be 0 (release), 1 (local test), or 2 (production smoke))
 endif
 
 ifeq ($(origin SERVER_WS_HOST), undefined)
@@ -67,8 +64,6 @@ SERVER_WS_HOST	:=	$(SERVER_HOST)
 else
 ifeq ($(TEST_MODE),1)
 SERVER_WS_HOST	:=	$(LOCAL_SERVER_HOST)
-else ifeq ($(TEST_MODE),2)
-SERVER_WS_HOST	:=	$(REMOTE_TEST_SERVER_HOST)
 else
 SERVER_WS_HOST	:=	$(LIVE_SERVER_HOST)
 endif
@@ -77,8 +72,6 @@ endif
 ifeq ($(origin SERVER_WS_PORT), undefined)
 ifeq ($(TEST_MODE),1)
 SERVER_WS_PORT	:=	$(LOCAL_SERVER_PORT)
-else ifeq ($(TEST_MODE),2)
-SERVER_WS_PORT	:=	$(REMOTE_TEST_SERVER_HTTPS_PORT)
 else
 SERVER_WS_PORT	:=	$(LIVE_SERVER_WS_PORT)
 endif
@@ -103,8 +96,6 @@ SERVER_HTTPS_HOST	:=	$(SERVER_HOST)
 else
 ifeq ($(TEST_MODE),1)
 SERVER_HTTPS_HOST	:=	$(LOCAL_SERVER_HOST)
-else ifeq ($(TEST_MODE),2)
-SERVER_HTTPS_HOST	:=	$(REMOTE_TEST_SERVER_HOST)
 else
 SERVER_HTTPS_HOST	:=	$(LIVE_SERVER_HOST)
 endif
@@ -113,8 +104,6 @@ endif
 ifeq ($(origin SERVER_HTTPS_PORT), undefined)
 ifeq ($(TEST_MODE),1)
 SERVER_HTTPS_PORT	:=	$(LOCAL_SERVER_PORT)
-else ifeq ($(TEST_MODE),2)
-SERVER_HTTPS_PORT	:=	$(REMOTE_TEST_SERVER_HTTPS_PORT)
 else
 SERVER_HTTPS_PORT	:=	$(LIVE_SERVER_HTTPS_PORT)
 endif
@@ -131,6 +120,11 @@ endif
 endif
 ifeq ($(filter $(DISABLE_UPDATER),0 1),)
 $(error DISABLE_UPDATER must be 0 or 1)
+endif
+ifeq ($(TEST_MODE),2)
+ifneq ($(DISABLE_UPDATER),1)
+$(error TEST_MODE=2 production smoke builds must keep the updater disabled)
+endif
 endif
 ifeq ($(DISABLE_UPDATER),0)
 UPDATER_ENABLED	:=	1
@@ -294,9 +288,8 @@ endif
 all: $(BUILD) $(GFXBUILD) $(DEPSDIR) $(CONFIG_STAMP) $(ROMFS_T3XFILES) $(T3XHFILES)
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 ifeq ($(TEST_MODE),2)
-	@mkdir -p "$(PUBLIC_BUILD_DIR)"
-	@cp "$(OUTPUT).3dsx" "$(PUBLIC_BUILD_DIR)/CollabDoodle-test-server2.3dsx"
-	@echo published remote test 3dsx to "$(PUBLIC_BUILD_DIR)/CollabDoodle-test-server2.3dsx"
+	@cp "$(OUTPUT).3dsx" "$(CURDIR)/CollabDoodle-test-production.3dsx"
+	@echo prepared production smoke 3dsx at "$(CURDIR)/CollabDoodle-test-production.3dsx"
 endif
 
 verify-release-config: all
@@ -331,9 +324,8 @@ endif
 cia:
 	@powershell -ExecutionPolicy Bypass -File "$(WIN_CURDIR)\scripts\build-cia.ps1" -ProjectRoot "$(WIN_CURDIR)" -AppVersion "$(APP_VERSION)" -TestMode $(TEST_MODE) -AppTitle "$(APP_TITLE)" -AppDescription "$(APP_DESCRIPTION)" -AppAuthor "$(APP_AUTHOR)"
 ifeq ($(TEST_MODE),2)
-	@mkdir -p "$(PUBLIC_BUILD_DIR)"
-	@cp "$(OUTPUT).cia" "$(PUBLIC_BUILD_DIR)/CollabDoodle-test-server2.cia"
-	@echo published remote test cia to "$(PUBLIC_BUILD_DIR)/CollabDoodle-test-server2.cia"
+	@cp "$(OUTPUT).cia" "$(CURDIR)/CollabDoodle-test-production.cia"
+	@echo prepared production smoke cia at "$(CURDIR)/CollabDoodle-test-production.cia"
 endif
 
 $(BUILD):

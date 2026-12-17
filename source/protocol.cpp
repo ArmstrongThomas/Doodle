@@ -189,6 +189,8 @@ bool Protocol::parseCanvasMeta(const char *line, CanvasMeta &meta)
     meta.height = jsonInt(line, "\"height\":");
     meta.compressedSize = jsonInt(line, "\"compressedSize\":");
     jsonString(line, "\"channel\":\"", meta.channel, sizeof(meta.channel));
+    meta.startupTelemetry = false;
+    jsonBoolRange(line, NULL, "\"startupTelemetry\":", meta.startupTelemetry);
     if (!meta.channel[0])
         strcpy(meta.channel, "main");
     return meta.width > 0 && meta.height > 0 && meta.compressedSize > 0;
@@ -700,7 +702,7 @@ void Protocol::buildHello(char *buffer, size_t size, const char *appId, const ch
 
     const char *capabilities =
         "\"capabilities\":[\"ui2-channel-info\",\"ui2-presence-compact\",\"ui2-ticket-cursor\","
-        "\"draw-size-tenths\",\"brush-feather\",\"brush-suite-v2\"]";
+        "\"draw-size-tenths\",\"brush-feather\",\"brush-suite-v2\",\"startup-telemetry-v1\"]";
     if (safePreferredChannel[0])
     {
         snprintf(buffer, size,
@@ -721,6 +723,59 @@ void Protocol::buildHello(char *buffer, size_t size, const char *appId, const ch
                  safeDeviceId, safeDeviceSecret, safeHardwareId, safeDeviceModel, safeDisplayName,
                  capabilities);
     }
+}
+
+void Protocol::buildCanvasReady(char *buffer, size_t size, const char *channel,
+                                int width, int height, int compressedBytes,
+                                unsigned long long receiveMs,
+                                unsigned long long inflateMs,
+                                unsigned long long applyMs,
+                                unsigned long long totalMs,
+                                unsigned long long tlsInitMs,
+                                unsigned long long dnsMs,
+                                unsigned long long tcpMs,
+                                unsigned long long tlsHandshakeMs,
+                                unsigned long long websocketHandshakeMs,
+                                unsigned long long transportTotalMs,
+                                bool resumed)
+{
+    static const unsigned int MAX_TELEMETRY_MS = 600000;
+    char safeChannel[25];
+    jsonSafeString(channel, safeChannel, sizeof(safeChannel));
+    const unsigned int safeWidth = (unsigned int)std::max(0, std::min(width, 1920));
+    const unsigned int safeHeight = (unsigned int)std::max(0, std::min(height, 1080));
+    const unsigned int safeCompressedBytes =
+        (unsigned int)std::max(0, std::min(compressedBytes, 10000000));
+    const unsigned int safeReceiveMs =
+        (unsigned int)std::min(receiveMs, (unsigned long long)MAX_TELEMETRY_MS);
+    const unsigned int safeInflateMs =
+        (unsigned int)std::min(inflateMs, (unsigned long long)MAX_TELEMETRY_MS);
+    const unsigned int safeApplyMs =
+        (unsigned int)std::min(applyMs, (unsigned long long)MAX_TELEMETRY_MS);
+    const unsigned int safeTotalMs =
+        (unsigned int)std::min(totalMs, (unsigned long long)MAX_TELEMETRY_MS);
+    const unsigned int safeTlsInitMs =
+        (unsigned int)std::min(tlsInitMs, (unsigned long long)MAX_TELEMETRY_MS);
+    const unsigned int safeDnsMs =
+        (unsigned int)std::min(dnsMs, (unsigned long long)MAX_TELEMETRY_MS);
+    const unsigned int safeTcpMs =
+        (unsigned int)std::min(tcpMs, (unsigned long long)MAX_TELEMETRY_MS);
+    const unsigned int safeTlsHandshakeMs =
+        (unsigned int)std::min(tlsHandshakeMs, (unsigned long long)MAX_TELEMETRY_MS);
+    const unsigned int safeWebsocketHandshakeMs =
+        (unsigned int)std::min(websocketHandshakeMs, (unsigned long long)MAX_TELEMETRY_MS);
+    const unsigned int safeTransportTotalMs =
+        (unsigned int)std::min(transportTotalMs, (unsigned long long)MAX_TELEMETRY_MS);
+    snprintf(buffer, size,
+             "{\"type\":\"canvasReady\",\"channel\":\"%s\",\"width\":%u,\"height\":%u,"
+             "\"compressedBytes\":%u,\"receiveMs\":%u,\"inflateMs\":%u,\"applyMs\":%u,\"totalMs\":%u,"
+             "\"tlsInitMs\":%u,\"dnsMs\":%u,\"tcpMs\":%u,\"tlsHandshakeMs\":%u,"
+             "\"websocketHandshakeMs\":%u,\"transportTotalMs\":%u,\"resumed\":%s}",
+             safeChannel, safeWidth, safeHeight, safeCompressedBytes,
+             safeReceiveMs, safeInflateMs, safeApplyMs, safeTotalMs,
+             safeTlsInitMs, safeDnsMs, safeTcpMs, safeTlsHandshakeMs,
+             safeWebsocketHandshakeMs, safeTransportTotalMs,
+             resumed ? "true" : "false");
 }
 
 void Protocol::buildSwitchChannel(char *buffer, size_t size, const char *channel)

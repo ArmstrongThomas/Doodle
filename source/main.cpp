@@ -96,6 +96,7 @@ struct DeviceIdentity {
 };
 
 static DeviceIdentity gIdentity = {{0}, {0}, "3DS User", "pending", "", ""};
+static bool gIdentityPersistenceDirty = false;
 static char gHardwareId[32] = "";
 static char gDeviceModel[24] = "3ds-family";
 static char gIdentityStorageStatus[64] = "STORE UNKNOWN";
@@ -107,6 +108,41 @@ static int gLastFallbackReadErr = 0;
 static char gRequiredRulesVersion[32] = "";
 static bool gNeedsDisplayName = false;
 static bool gNeedsRules = false;
+
+static const unsigned int STARTUP_TIMING_MAX_MS = 600000;
+struct StartupTimings
+{
+    u64 appStartedAt;
+    unsigned int identityLoadMs;
+    unsigned int settingsLoadMs;
+    unsigned int identitySaveMs;
+    unsigned int settingsSaveMs;
+};
+static StartupTimings gStartupTimings = {0, 0, 0, 0, 0};
+
+static unsigned int boundedElapsedMs(u64 startedAt, u64 finishedAt)
+{
+    if (finishedAt < startedAt)
+        return 0;
+    return (unsigned int)std::min(
+        finishedAt - startedAt, (u64)STARTUP_TIMING_MAX_MS);
+}
+
+static void addStartupTiming(unsigned int &total, unsigned int elapsed)
+{
+    total = (unsigned int)std::min(
+        (u64)total + elapsed, (u64)STARTUP_TIMING_MAX_MS);
+}
+
+static bool updateIdentityField(char *destination, size_t destinationSize,
+                                const char *value)
+{
+    if (!destination || destinationSize == 0 || !value || !value[0] ||
+        strcmp(destination, value) == 0)
+        return false;
+    snprintf(destination, destinationSize, "%s", value);
+    return true;
+}
 
 enum OnboardingStage
 {
@@ -288,7 +324,12 @@ static bool verifyIdentityWrite(const char *path)
     DeviceIdentity current = gIdentity;
     bool ok = readIdentityFile(path) &&
               strcmp(gIdentity.deviceId, expected.deviceId) == 0 &&
-              strcmp(gIdentity.deviceSecret, expected.deviceSecret) == 0;
+              strcmp(gIdentity.deviceSecret, expected.deviceSecret) == 0 &&
+              strcmp(gIdentity.displayName, expected.displayName) == 0 &&
+              strcmp(gIdentity.username, expected.username) == 0 &&
+              strcmp(gIdentity.backupCode, expected.backupCode) == 0 &&
+              strcmp(gIdentity.rulesAcceptedVersion,
+                     expected.rulesAcceptedVersion) == 0;
     gIdentity = current;
     return ok;
 }
@@ -299,8 +340,9 @@ static const char *deviceIdSuffix()
     return len > 6 ? gIdentity.deviceId + len - 6 : gIdentity.deviceId;
 }
 
-static void saveDeviceIdentity()
+static bool saveDeviceIdentity()
 {
+    const u64 saveStartedAt = osGetTime();
     mkdir("sdmc:/3ds", 0777);
     mkdir("sdmc:/3ds/CollabDoodle", 0777);
 
@@ -310,6 +352,7 @@ static void saveDeviceIdentity()
     int fallbackErr = fallbackOk ? 0 : errno;
     bool primaryVerify = primaryOk && verifyIdentityWrite(IDENTITY_PRIMARY_PATH);
     bool fallbackVerify = fallbackOk && verifyIdentityWrite(IDENTITY_FALLBACK_PATH);
+    gIdentityPersistenceDirty = !(primaryVerify && fallbackVerify);
 
     if (primaryVerify)
         snprintf(gIdentityStorageStatus, sizeof(gIdentityStorageStatus), "SAVED P %s", deviceIdSuffix());
@@ -319,6 +362,11 @@ static void saveDeviceIdentity()
         snprintf(gIdentityStorageStatus, sizeof(gIdentityStorageStatus), "WRITE NOREAD %d/%d", gLastPrimaryReadErr, gLastFallbackReadErr);
     else
         snprintf(gIdentityStorageStatus, sizeof(gIdentityStorageStatus), "SAVE ERR %d/%d", primaryErr, fallbackErr);
+
+    const unsigned int elapsed = boundedElapsedMs(saveStartedAt, osGetTime());
+    addStartupTiming(gStartupTimings.identitySaveMs, elapsed);
+    printf("Identity persistence timing: %u ms\n", elapsed);
+    return !gIdentityPersistenceDirty;
 }
 
 static void loadDeviceIdentity()
@@ -434,31 +482,13 @@ static bool sendClientHello(const char *packageType)
     return NetworkManager::sendSessionHello(hello, strlen(hello));
 }
 
-static void rememberSuccessfulChannel(const char *channel)
+static bool rememberSuccessfulChannel(const char *channel)
 {
     if (!channel || !channel[0] ||
         !Doodle::setLastSuccessfulChannel(gClientSettings, channel))
-        return;
-    gClientSettings.brushShape = (Doodle::ClientBrushShape)std::max(
-        0, std::min(currentBrushShape, (int)Doodle::CLIENT_BRUSH_SHAPE_COUNT - 1));
-    gClientSettings.brushSizeTenths = std::max(
-        Doodle::CLIENT_BRUSH_SIZE_MIN_TENTHS,
-        std::min(currentBrushSizeTenths, Doodle::CLIENT_BRUSH_SIZE_MAX_TENTHS));
-    gClientSettings.brushFeatherEnabled = gFeatherEnabled;
-    gClientSettings.solidColor.r = currentColor.r;
-    gClientSettings.solidColor.g = currentColor.g;
-    gClientSettings.solidColor.b = currentColor.b;
-    for (int slot = 0; slot < Doodle::CLIENT_PALETTE_COLOR_COUNT; ++slot)
-    {
-        gClientSettings.palette[slot].r = gCustomPalette[slot].r;
-        gClientSettings.palette[slot].g = gCustomPalette[slot].g;
-        gClientSettings.palette[slot].b = gCustomPalette[slot].b;
-    }
+        return false;
     snprintf(gPreferredChannel, sizeof(gPreferredChannel), "%s", channel);
-    Doodle::SettingsSaveResult result = Doodle::saveClientSettings(gClientSettings);
-    if (result != Doodle::SETTINGS_SAVE_OK)
-        printf("Could not remember channel: %s\n",
-               Doodle::settingsSaveResultLabel(result));
+    return true;
 }
 
 static void putPixel(u8 *fb, int width, int height, int x, int y, u8 r, u8 g, u8 b)
@@ -1649,20 +1679,24 @@ static bool recoverIdentity()
 
 static void applyIdentityAccepted(const IdentityInfo &identityInfo)
 {
-    if (identityInfo.username[0])
-        snprintf(gIdentity.username, sizeof(gIdentity.username), "%s", identityInfo.username);
-    if (identityInfo.displayName[0])
-        snprintf(gIdentity.displayName, sizeof(gIdentity.displayName), "%s", identityInfo.displayName);
-    saveDeviceIdentity();
+    bool changed = updateIdentityField(
+        gIdentity.username, sizeof(gIdentity.username), identityInfo.username);
+    changed = updateIdentityField(
+                  gIdentity.displayName, sizeof(gIdentity.displayName),
+                  identityInfo.displayName) || changed;
+    if (changed || gIdentityPersistenceDirty)
+        saveDeviceIdentity();
 }
 
 static void applyBackupCode(const IdentityInfo &identityInfo)
 {
-    if (identityInfo.username[0])
-        snprintf(gIdentity.username, sizeof(gIdentity.username), "%s", identityInfo.username);
-    if (identityInfo.backupCode[0])
-        snprintf(gIdentity.backupCode, sizeof(gIdentity.backupCode), "%s", identityInfo.backupCode);
-    saveDeviceIdentity();
+    bool changed = updateIdentityField(
+        gIdentity.username, sizeof(gIdentity.username), identityInfo.username);
+    changed = updateIdentityField(
+                  gIdentity.backupCode, sizeof(gIdentity.backupCode),
+                  identityInfo.backupCode) || changed;
+    if (changed || gIdentityPersistenceDirty)
+        saveDeviceIdentity();
 }
 
 static int rootMenuItemCount(bool staff)
@@ -2151,6 +2185,7 @@ static void drawBottomRoute(u8 *framebuffer, int fbWidth, int fbHeight,
 // Function to decompress data
 int main(int argc, char **argv)
 {
+    gStartupTimings.appStartedAt = osGetTime();
     gfxInitDefault();
     aptHookCookie aptCookie;
     aptHook(&aptCookie, handleAptEvent, NULL);
@@ -2176,10 +2211,19 @@ int main(int argc, char **argv)
     printf("Package: %s\n", packageType);
     initHardwareId();
     printf("Device model: %s\n", gDeviceModel);
+    const u64 identityLoadStartedAt = osGetTime();
     loadDeviceIdentity();
+    gStartupTimings.identityLoadMs = boundedElapsedMs(
+        identityLoadStartedAt, osGetTime());
     // Identity initialization mounts the SD filesystem shared by both files.
     // Settings remain independent and never modify identity credentials.
+    const u64 settingsLoadStartedAt = osGetTime();
     settingsLoad = Doodle::loadClientSettings(gClientSettings);
+    gStartupTimings.settingsLoadMs = boundedElapsedMs(
+        settingsLoadStartedAt, osGetTime());
+    Doodle::ClientSettings persistedClientSettings = gClientSettings;
+    bool persistedClientSettingsNeedsRepair =
+        settingsLoad == Doodle::SETTINGS_LOAD_BACKUP;
     currentBrushShape = (int)gClientSettings.brushShape;
     currentBrushSizeTenths = gClientSettings.brushSizeTenths;
     gFeatherEnabled = gClientSettings.brushFeatherEnabled;
@@ -2200,6 +2244,9 @@ int main(int argc, char **argv)
     printf("Identity: %s\n", gIdentity.deviceId);
     printf("Hardware: %s\n", gHardwareId);
     printf("Identity boot: %s\n", gIdentityBootStatus);
+    printf("Startup local timing: identityLoad=%u ms settingsLoad=%u ms identitySave=%u ms\n",
+           gStartupTimings.identityLoadMs, gStartupTimings.settingsLoadMs,
+           gStartupTimings.identitySaveMs);
 
     if (!NetworkManager::initialize())
     {
@@ -2207,7 +2254,34 @@ int main(int argc, char **argv)
     }
     atexit(NetworkManager::shutdown);
 
-    if (!NetworkManager::waitForConnected(35000))
+    bool initialConnectionReady = false;
+    // The worker has independent 10 s TCP, 30 s TLS, and 10 s WebSocket
+    // budgets. Keep the startup gate long enough for one worst-case attempt.
+    const u64 initialConnectionDeadline = osGetTime() + 55000;
+    NetworkConnectionPhase lastRenderedPhase = NETWORK_CONNECTION_IDLE;
+    u64 lastConnectionProgressDrawAt = 0;
+    while (osGetTime() <= initialConnectionDeadline)
+    {
+        if (NetworkManager::waitForConnected(100))
+        {
+            initialConnectionReady = true;
+            break;
+        }
+        const u64 now = osGetTime();
+        NetworkConnectionProgress progress = NetworkManager::connectionProgress();
+        if (progress.phase != lastRenderedPhase ||
+            now - lastConnectionProgressDrawAt >= 250)
+        {
+            char phaseLine[64];
+            snprintf(phaseLine, sizeof(phaseLine), "%s",
+                     NetworkManager::connectionPhaseLabel(progress.phase));
+            drawStatusScreen("Connecting securely", phaseLine, 0, 0);
+            lastRenderedPhase = progress.phase;
+            lastConnectionProgressDrawAt = now;
+        }
+    }
+
+    if (!initialConnectionReady)
     {
         char connectionError[160];
         snprintf(connectionError, sizeof(connectionError), "%s", NetworkManager::lastError());
@@ -2232,6 +2306,16 @@ int main(int argc, char **argv)
                  connectionError, Updater::lastError());
         return 1;
     }
+
+    NetworkConnectionProgress initialTransport = NetworkManager::connectionProgress();
+    printf("Transport timing: tlsInit=%lu ms dns=%lu ms tcp=%lu ms tls=%lu ms websocket=%lu ms total=%lu ms resumed=%s\n",
+           (unsigned long)initialTransport.tlsInitMs,
+           (unsigned long)initialTransport.dnsMs,
+           (unsigned long)initialTransport.tcpMs,
+           (unsigned long)initialTransport.tlsHandshakeMs,
+           (unsigned long)initialTransport.websocketHandshakeMs,
+           (unsigned long)initialTransport.transportTotalMs,
+           initialTransport.resumed ? "yes" : "no");
 
     if (!sendClientHello(packageType))
     {
@@ -2431,8 +2515,19 @@ int main(int argc, char **argv)
     char pendingRulesVersion[32] = "";
     bool rulesRequireFreshAPress = false;
     bool rulesRenderedSinceKeyboard = false;
-    bool clientSettingsDirty = false;
+    bool clientSettingsDirty = persistedClientSettingsNeedsRepair;
     u64 clientSettingsSaveAfter = 0;
+    bool startupCanvasLoaded = false;
+    bool firstDrawableFramePresented = false;
+    bool startupCanvasReadyRecorded = false;
+    bool startupCanvasReadyPending = false;
+    CanvasMeta pendingStartupCanvasReadyMeta;
+    memset(&pendingStartupCanvasReadyMeta, 0,
+           sizeof(pendingStartupCanvasReadyMeta));
+    u64 pendingStartupMetaReceivedAt = 0;
+    u64 pendingStartupSnapshotReceivedAt = 0;
+    u64 pendingStartupInflateStartedAt = 0;
+    u64 pendingStartupInflateFinishedAt = 0;
 
     auto isModOrAdmin = [&]() -> bool
     {
@@ -2521,7 +2616,9 @@ int main(int argc, char **argv)
     auto markClientSettingsDirty = [&]()
     {
         clientSettingsDirty = true;
-        clientSettingsSaveAfter = osGetTime() + 500;
+        clientSettingsSaveAfter = firstDrawableFramePresented
+                                      ? osGetTime() + 500
+                                      : 0;
     };
 
     auto resetPaletteToDefaults = [&]()
@@ -2558,15 +2655,83 @@ int main(int argc, char **argv)
             gClientSettings.palette[paletteIndex].g = gCustomPalette[paletteIndex].g;
             gClientSettings.palette[paletteIndex].b = gCustomPalette[paletteIndex].b;
         }
+        if (!persistedClientSettingsNeedsRepair &&
+            Doodle::clientSettingsEqual(gClientSettings, persistedClientSettings))
+        {
+            clientSettingsDirty = false;
+            clientSettingsSaveAfter = 0;
+            return true;
+        }
+
+        const u64 saveStartedAt = osGetTime();
         Doodle::SettingsSaveResult result = Doodle::saveClientSettings(gClientSettings);
+        const unsigned int elapsed = boundedElapsedMs(saveStartedAt, osGetTime());
+        addStartupTiming(gStartupTimings.settingsSaveMs, elapsed);
+        printf("Settings persistence timing: %u ms\n", elapsed);
         clientSettingsDirty = result != Doodle::SETTINGS_SAVE_OK;
         if (!clientSettingsDirty)
+        {
+            persistedClientSettings = gClientSettings;
+            persistedClientSettingsNeedsRepair = false;
             clientSettingsSaveAfter = 0;
+        }
         else
             clientSettingsSaveAfter = osGetTime() + 5000;
         if (result != Doodle::SETTINGS_SAVE_OK)
             printf("Settings save failed: %s\n", Doodle::settingsSaveResultLabel(result));
         return result == Doodle::SETTINGS_SAVE_OK;
+    };
+
+    auto queueStartupCanvasReady = [&](const CanvasMeta &readyMeta,
+                                       u64 metaReceivedAt,
+                                       u64 snapshotReceivedAt,
+                                       u64 inflateStartedAt,
+                                       u64 inflateFinishedAt)
+    {
+        if (!readyMeta.startupTelemetry || startupCanvasReadyRecorded)
+            return;
+        pendingStartupCanvasReadyMeta = readyMeta;
+        pendingStartupMetaReceivedAt = metaReceivedAt;
+        pendingStartupSnapshotReceivedAt = snapshotReceivedAt;
+        pendingStartupInflateStartedAt = inflateStartedAt;
+        pendingStartupInflateFinishedAt = inflateFinishedAt;
+        startupCanvasReadyPending = true;
+    };
+
+    auto sendPendingStartupCanvasReady = [&](u64 readyAt)
+    {
+        if (!startupCanvasReadyPending || startupCanvasReadyRecorded)
+            return;
+        const unsigned int receiveMs = boundedElapsedMs(
+            pendingStartupMetaReceivedAt, pendingStartupSnapshotReceivedAt);
+        const unsigned int inflateMs = boundedElapsedMs(
+            pendingStartupInflateStartedAt,
+            pendingStartupInflateFinishedAt);
+        const unsigned int applyMs = boundedElapsedMs(
+            pendingStartupInflateFinishedAt, readyAt);
+        const unsigned int totalMs = boundedElapsedMs(
+            gStartupTimings.appStartedAt, readyAt);
+        NetworkConnectionProgress transport = NetworkManager::connectionProgress();
+        char readyMessage[512];
+        Protocol::buildCanvasReady(
+            readyMessage, sizeof(readyMessage), pendingStartupCanvasReadyMeta.channel,
+            pendingStartupCanvasReadyMeta.width,
+            pendingStartupCanvasReadyMeta.height,
+            pendingStartupCanvasReadyMeta.compressedSize,
+            receiveMs, inflateMs, applyMs, totalMs,
+            transport.tlsInitMs, transport.dnsMs, transport.tcpMs,
+            transport.tlsHandshakeMs, transport.websocketHandshakeMs,
+            transport.transportTotalMs, transport.resumed);
+        const bool telemetrySent = NetworkManager::sendText(readyMessage);
+        if (!telemetrySent)
+            return;
+        startupCanvasReadyRecorded = true;
+        startupCanvasReadyPending = false;
+        printf("Startup canvas timing: receive=%u ms inflate=%u ms apply=%u ms total=%u ms "
+               "identityLoad=%u ms settingsLoad=%u ms identitySave=%u ms settingsSave=%u ms\n",
+               receiveMs, inflateMs, applyMs, totalMs,
+               gStartupTimings.identityLoadMs, gStartupTimings.settingsLoadMs,
+               gStartupTimings.identitySaveMs, gStartupTimings.settingsSaveMs);
     };
 
     auto clearOnboardingSubmission = [&]()
@@ -2976,8 +3141,10 @@ int main(int argc, char **argv)
                 if (previousStage == ONBOARDING_SUBMITTING_DISPLAY_NAME && pendingDisplayName[0])
                 {
                     snprintf(identityInfo.displayName, sizeof(identityInfo.displayName), "%s", pendingDisplayName);
-                    snprintf(gIdentity.displayName, sizeof(gIdentity.displayName), "%s", pendingDisplayName);
-                    saveDeviceIdentity();
+                    if (updateIdentityField(
+                            gIdentity.displayName, sizeof(gIdentity.displayName),
+                            pendingDisplayName) || gIdentityPersistenceDirty)
+                        saveDeviceIdentity();
                     setIdentityNotice("NAME SAVED");
                 }
                 topMode = TOP_MODE_RULES;
@@ -3000,17 +3167,24 @@ int main(int argc, char **argv)
             }
             else
             {
+                bool identityChanged = false;
                 if (previousStage == ONBOARDING_SUBMITTING_DISPLAY_NAME && pendingDisplayName[0])
                 {
                     snprintf(identityInfo.displayName, sizeof(identityInfo.displayName), "%s", pendingDisplayName);
-                    snprintf(gIdentity.displayName, sizeof(gIdentity.displayName), "%s", pendingDisplayName);
+                    identityChanged = updateIdentityField(
+                        gIdentity.displayName, sizeof(gIdentity.displayName),
+                        pendingDisplayName);
                     setIdentityNotice("NAME SAVED");
                 }
                 else if (previousStage == ONBOARDING_SUBMITTING_RULES)
                     setIdentityNotice("RULES ACCEPTED");
                 if (authoritativeRulesVersion[0])
-                    snprintf(gIdentity.rulesAcceptedVersion, sizeof(gIdentity.rulesAcceptedVersion), "%s", authoritativeRulesVersion);
-                saveDeviceIdentity();
+                    identityChanged = updateIdentityField(
+                                          gIdentity.rulesAcceptedVersion,
+                                          sizeof(gIdentity.rulesAcceptedVersion),
+                                          authoritativeRulesVersion) || identityChanged;
+                if (identityChanged || gIdentityPersistenceDirty)
+                    saveDeviceIdentity();
                 onboardingStage = ONBOARDING_READY;
                 clearOnboardingSubmission();
                 rulesRequireFreshAPress = false;
@@ -3127,13 +3301,18 @@ int main(int argc, char **argv)
         {
             if (Protocol::parseRulesRequired(jsonLine, gateVersion, sizeof(gateVersion)) && gateVersion[0])
                 snprintf(gRequiredRulesVersion, sizeof(gRequiredRulesVersion), "%s", gateVersion);
+            bool identityChanged = false;
             if (gRequiredRulesVersion[0])
-                snprintf(gIdentity.rulesAcceptedVersion, sizeof(gIdentity.rulesAcceptedVersion), "%s", gRequiredRulesVersion);
+                identityChanged = updateIdentityField(
+                    gIdentity.rulesAcceptedVersion,
+                    sizeof(gIdentity.rulesAcceptedVersion),
+                    gRequiredRulesVersion);
             gNeedsRules = false;
             onboardingStage = gNeedsDisplayName ? ONBOARDING_WAITING_DISPLAY_NAME : ONBOARDING_READY;
             clearOnboardingSubmission();
             rulesRequireFreshAPress = false;
-            saveDeviceIdentity();
+            if (identityChanged || gIdentityPersistenceDirty)
+                saveDeviceIdentity();
             setIdentityNotice("RULES OK");
             topMode = TOP_MODE_CANVAS;
             return true;
@@ -3229,6 +3408,8 @@ int main(int argc, char **argv)
         bool receivedMeta = false;
         bool initialHelloSent = true;
         std::vector<uint8_t> initialCanvas;
+        u64 initialCanvasMetaReceivedAt = 0;
+        u64 initialCanvasReceivedAt = 0;
         u64 initialDeadline = osGetTime() + 30000;
         NetworkEvent event;
         while (osGetTime() < initialDeadline)
@@ -3241,6 +3422,8 @@ int main(int argc, char **argv)
                 receivedMeta = false;
                 initialHelloSent = false;
                 initialCanvas.clear();
+                initialCanvasMetaReceivedAt = 0;
+                initialCanvasReceivedAt = 0;
                 continue;
             }
             if (event.type == NETWORK_EVENT_CONNECTED)
@@ -3257,6 +3440,7 @@ int main(int argc, char **argv)
             {
                 if (receivedMeta)
                 {
+                    initialCanvasReceivedAt = osGetTime();
                     initialCanvas = std::move(event.payload);
                     break;
                 }
@@ -3303,6 +3487,7 @@ int main(int argc, char **argv)
                     break;
                 }
                 receivedMeta = true;
+                initialCanvasMetaReceivedAt = osGetTime();
                 initialDeadline = osGetTime() +
                     Doodle::canvasSnapshotTimeoutMs(meta.compressedSize);
             }
@@ -3330,11 +3515,20 @@ int main(int argc, char **argv)
 
             if (initialCanvas.size() == (size_t)meta.compressedSize)
             {
-                if (canvas.allocate(canvasWidth, canvasHeight) && canvas.loadFromCompressed(initialCanvas.data(), initialCanvas.size()))
+                const u64 inflateStartedAt = osGetTime();
+                const bool loaded = canvas.allocate(canvasWidth, canvasHeight) &&
+                                    canvas.loadFromCompressed(initialCanvas.data(), initialCanvas.size());
+                const u64 inflateFinishedAt = osGetTime();
+                if (loaded)
                 {
                     fullCanvas = canvas.pixels;
                     Renderer::invalidateMinimap();
-                    rememberSuccessfulChannel(canvas.channel);
+                    if (rememberSuccessfulChannel(canvas.channel))
+                        markClientSettingsDirty();
+                    startupCanvasLoaded = true;
+                    queueStartupCanvasReady(
+                        meta, initialCanvasMetaReceivedAt, initialCanvasReceivedAt,
+                        inflateStartedAt, inflateFinishedAt);
                     printf("Canvas decompressed successfully (%dx%d, capacity %d bytes).\n",
                            canvas.width, canvas.height, canvas.capacity);
                 }
@@ -3377,6 +3571,7 @@ int main(int argc, char **argv)
     CanvasMeta realtimeCanvasMeta;
     memset(&realtimeCanvasMeta, 0, sizeof(realtimeCanvasMeta));
     bool realtimeCanvasPending = false;
+    u64 realtimeCanvasMetaReceivedAt = 0;
     bool sessionAwaitingSnapshot = false;
     u64 sessionSnapshotDeadline = 0;
     int circleNavRepeatFrames = 0;
@@ -3513,7 +3708,8 @@ int main(int argc, char **argv)
             clearAdminNotice();
         if (ticketNotice.expire(osGetTime()))
             topRenderFrame = 10;
-        if (clientSettingsDirty && clientSettingsSaveAfter > 0 &&
+        if (firstDrawableFramePresented && clientSettingsDirty &&
+            clientSettingsSaveAfter > 0 &&
             osGetTime() >= clientSettingsSaveAfter)
             flushClientSettings();
 
@@ -5941,6 +6137,8 @@ int main(int argc, char **argv)
             if (networkEvent.type == NETWORK_EVENT_CONNECTED)
             {
                 realtimeCanvasPending = false;
+                startupCanvasReadyRecorded = false;
+                startupCanvasReadyPending = false;
                 sessionAwaitingSnapshot = sendClientHello(packageType);
                 sessionSnapshotDeadline = sessionAwaitingSnapshot ? osGetTime() + 30000 : 0;
                 if (!sessionAwaitingSnapshot)
@@ -5962,6 +6160,7 @@ int main(int argc, char **argv)
             if (networkEvent.type == NETWORK_EVENT_DISCONNECTED || networkEvent.type == NETWORK_EVENT_ERROR)
             {
                 realtimeCanvasPending = false;
+                startupCanvasReadyPending = false;
                 sessionAwaitingSnapshot = false;
                 sessionSnapshotDeadline = 0;
                 UIState::clearPoints();
@@ -5999,6 +6198,7 @@ int main(int argc, char **argv)
                     }
                     realtimeCanvasMeta = meta;
                     realtimeCanvasPending = true;
+                    realtimeCanvasMetaReceivedAt = osGetTime();
                     sessionAwaitingSnapshot = true;
                     sessionSnapshotDeadline = osGetTime() +
                         Doodle::canvasSnapshotTimeoutMs(meta.compressedSize);
@@ -6035,8 +6235,11 @@ int main(int argc, char **argv)
             {
                 if (realtimeCanvasPending)
                 {
+                    const u64 snapshotReceivedAt = osGetTime();
                     size_t expectedSize = (size_t)realtimeCanvasMeta.compressedSize;
                     bool loaded = networkEvent.payload.size() == expectedSize;
+                    u64 inflateStartedAt = snapshotReceivedAt;
+                    u64 inflateFinishedAt = snapshotReceivedAt;
                     const bool resetViewport = Doodle::shouldResetCanvasViewport(
                         canvas.channel, realtimeCanvasMeta.channel);
                     if (loaded)
@@ -6044,8 +6247,10 @@ int main(int argc, char **argv)
                         canvasWidth = realtimeCanvasMeta.width;
                         canvasHeight = realtimeCanvasMeta.height;
                         canvas.setChannel(realtimeCanvasMeta.channel);
+                        inflateStartedAt = osGetTime();
                         loaded = canvas.allocate(canvasWidth, canvasHeight) &&
                                  canvas.loadFromCompressed(networkEvent.payload.data(), networkEvent.payload.size());
+                        inflateFinishedAt = osGetTime();
                     }
                     realtimeCanvasPending = false;
                     if (loaded)
@@ -6063,7 +6268,8 @@ int main(int argc, char **argv)
                         const bool completedChannelSwitch =
                             pendingChannelSwitch[0] &&
                             strcmp(pendingChannelSwitch, canvas.channel) == 0;
-                        rememberSuccessfulChannel(canvas.channel);
+                        if (rememberSuccessfulChannel(canvas.channel))
+                            markClientSettingsDirty();
                         pendingChannelSwitch[0] = '\0';
                         pendingChannelSwitchDeadline = 0;
                         setAdminNotice(completedChannelSwitch ? "CHANNEL READY" :
@@ -6080,6 +6286,11 @@ int main(int argc, char **argv)
                         else
                             topMode = TOP_MODE_CANVAS;
                         topRenderFrame = 10;
+                        startupCanvasLoaded = true;
+                        queueStartupCanvasReady(
+                            realtimeCanvasMeta, realtimeCanvasMetaReceivedAt,
+                            snapshotReceivedAt, inflateStartedAt,
+                            inflateFinishedAt);
                         printf("Loaded WebSocket canvas %s (%dx%d, capacity %d bytes).\n",
                                canvas.channel, canvas.width, canvas.height, canvas.capacity);
                     }
@@ -6502,10 +6713,23 @@ int main(int argc, char **argv)
 
         gfxFlushBuffers();
         gfxSwapBuffers();
+        const bool drawableFramePresented = startupCanvasLoaded &&
+            !supportOnlyMode && !gNeedsDisplayName && !gNeedsRules &&
+            topMode == TOP_MODE_CANVAS && !gDisconnectReason[0];
+        if (!firstDrawableFramePresented && drawableFramePresented)
+        {
+            firstDrawableFramePresented = true;
+            if (clientSettingsDirty && clientSettingsSaveAfter == 0)
+                clientSettingsSaveAfter = osGetTime() + 500;
+        }
+        if (drawableFramePresented && startupCanvasReadyPending)
+            sendPendingStartupCanvasReady(osGetTime());
     }
 
     if (clientSettingsDirty)
         flushClientSettings();
+    if (gIdentityPersistenceDirty)
+        saveDeviceIdentity();
     NetworkManager::disconnect();
     free(buffer);
     aptUnhook(&aptCookie);

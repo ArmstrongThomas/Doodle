@@ -173,6 +173,7 @@ void testSettingsRoundTripAndRecovery()
     ClientSettings first;
     resetClientSettings(first);
     CHECK(setLastSuccessfulChannel(first, "sketch"));
+    CHECK(!setLastSuccessfulChannel(first, "sketch"));
     first.zoomOverlaySide = ZOOM_OVERLAY_RIGHT;
     first.brushShape = CLIENT_BRUSH_SPRAY;
     first.brushSizeTenths = 75;
@@ -375,6 +376,38 @@ void testProtocolAdditionsAndEscaping()
     CHECK(strstr(command, "\"draw-size-tenths\"") != NULL);
     CHECK(strstr(command, "\"brush-feather\"") != NULL);
     CHECK(strstr(command, "\"brush-suite-v2\"") != NULL);
+    CHECK(strstr(command, "\"startup-telemetry-v1\"") != NULL);
+
+    CanvasMeta canvasMeta;
+    CHECK(Protocol::parseCanvasMeta(
+        "{\"type\":\"compressedCanvas\",\"width\":960,\"height\":540,"
+        "\"compressedSize\":1234,\"channel\":\"main\"}", canvasMeta));
+    CHECK(!canvasMeta.startupTelemetry);
+    CHECK(Protocol::parseCanvasMeta(
+        "{\"type\":\"compressedCanvas\",\"width\":960,\"height\":540,"
+        "\"compressedSize\":1234,\"channel\":\"main\",\"startupTelemetry\":true}",
+        canvasMeta));
+    CHECK(canvasMeta.startupTelemetry);
+
+    Protocol::buildCanvasReady(command, sizeof(command), "main", 1920, 1080,
+                               6222706, 14, 90, 2, 10123,
+                               11, 22, 33, 44, 55, 165, true);
+    CHECK(strcmp(command,
+                 "{\"type\":\"canvasReady\",\"channel\":\"main\",\"width\":1920,\"height\":1080,"
+                 "\"compressedBytes\":6222706,\"receiveMs\":14,\"inflateMs\":90,\"applyMs\":2,\"totalMs\":10123,"
+                 "\"tlsInitMs\":11,\"dnsMs\":22,\"tcpMs\":33,\"tlsHandshakeMs\":44,"
+                 "\"websocketHandshakeMs\":55,\"transportTotalMs\":165,\"resumed\":true}") == 0);
+    Protocol::buildCanvasReady(command, sizeof(command), "main", -1, 9999,
+                               -1, 999999999ULL, 999999999ULL, 999999999ULL, 999999999ULL,
+                               999999999ULL, 999999999ULL, 999999999ULL, 999999999ULL,
+                               999999999ULL, 999999999ULL, false);
+    CHECK(strstr(command, "\"width\":0") != NULL);
+    CHECK(strstr(command, "\"height\":1080") != NULL);
+    CHECK(strstr(command, "\"compressedBytes\":0") != NULL);
+    CHECK(strstr(command, "\"receiveMs\":600000") != NULL);
+    CHECK(strstr(command, "\"totalMs\":600000") != NULL);
+    CHECK(strstr(command, "\"transportTotalMs\":600000") != NULL);
+    CHECK(strstr(command, "\"resumed\":false") != NULL);
 
     Protocol::buildTicketCreate(
         command, sizeof(command), "report", "A \"quoted\" title",

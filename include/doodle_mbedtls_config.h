@@ -13,6 +13,7 @@
 #define MBEDTLS_SSL_TLS_C
 #define MBEDTLS_SSL_SERVER_NAME_INDICATION
 #define MBEDTLS_SSL_EXTENDED_MASTER_SECRET
+#define MBEDTLS_SSL_SESSION_TICKETS
 #define MBEDTLS_KEY_EXCHANGE_ECDHE_ECDSA_ENABLED
 
 /* Only these curves are offered during the TLS handshake. secp521r1 remains

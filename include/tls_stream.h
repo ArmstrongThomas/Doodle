@@ -2,6 +2,7 @@
 #define TLS_STREAM_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 // A TLS 1.2 client stream backed by a nonblocking socket. Global TLS state must
 // be initialized after socInit() and shut down before socExit(). Each instance
@@ -9,6 +10,33 @@
 class TlsStream
 {
 public:
+    enum ConnectPhase
+    {
+        CONNECT_PHASE_DNS,
+        CONNECT_PHASE_TCP,
+        CONNECT_PHASE_TLS_HANDSHAKE
+    };
+
+    struct ConnectMetrics
+    {
+        uint32_t dnsMs;
+        uint32_t tcpMs;
+        uint32_t tlsHandshakeMs;
+        bool resumed;
+
+        ConnectMetrics()
+            : dnsMs(0), tcpMs(0), tlsHandshakeMs(0), resumed(false)
+        {
+        }
+    };
+
+    // Called at phase boundaries and while a socket operation is waiting.
+    // Returning false cancels the attempt. The callback runs on the owning
+    // network/update worker and must not block.
+    typedef bool (*ConnectProgressCallback)(ConnectPhase phase,
+                                            const ConnectMetrics& metrics,
+                                            void* userData);
+
     enum IoResult
     {
         IO_OK,
@@ -25,9 +53,17 @@ public:
     static bool initialize();
     static void shutdown();
 
-    // TCP connect and the verified TLS handshake share timeoutMs and should
-    // run on a network/update worker. DNS uses the platform resolver.
+    // TCP connect and the verified TLS handshake each receive timeoutMs and
+    // should run on a network/update worker. DNS uses the platform resolver.
     bool connect(const char* host, const char* port, int timeoutMs);
+
+    // Phase-specific variant. Keeping a full TLS budget is important on Old
+    // 3DS, while a shorter TCP budget avoids one dead route consuming it.
+    bool connect(const char* host, const char* port, int tcpTimeoutMs,
+                 int tlsHandshakeTimeoutMs, ConnectProgressCallback callback,
+                 void* userData);
+
+    const ConnectMetrics& connectMetrics() const;
 
     // Once connected, I/O is nonblocking and may complete only part of the
     // supplied buffer. A write retried after IO_WOULD_BLOCK must use the same

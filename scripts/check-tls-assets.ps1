@@ -24,6 +24,7 @@ if ($version -notmatch '#define\s+MBEDTLS_VERSION_STRING\s+"3\.6\.7"') {
 $config = [System.IO.File]::ReadAllText($configPath)
 $requiredDefines = @(
     'MBEDTLS_SSL_PROTO_TLS1_2',
+    'MBEDTLS_SSL_SESSION_TICKETS',
     'MBEDTLS_KEY_EXCHANGE_ECDHE_ECDSA_ENABLED',
     'MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256',
     'MBEDTLS_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256',
